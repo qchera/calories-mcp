@@ -1,22 +1,36 @@
 """MCP server entry point: the `MCPServer` named "calories-mcp".
 
-`calories-mcp` runs it over stdio. No tools are registered yet; later tasks add `ToolSpec`
-entries to `TOOLS`, and `_register` wires each one with its annotations and error mapping.
+`calories-mcp` runs it over stdio. No tools are registered yet; later tasks register each one
+in `build_server()` through `add_tool`, which makes it read-only unless told otherwise.
+
+Errors: a tool raises `CaloriesError` for a failure the model or the user can act on, and its
+message reaches the model as a tool error. Any other exception is a crash: the SDK shows the
+model only "Error executing tool <name>".
 
 Logging goes to stderr only: stdout is the MCP protocol channel, and anything printed there
 breaks the client connection. `MCPServer()` itself configures the root logger with a stderr
 handler; never `print`.
 """
 
-import functools
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any
 
 from mcp.server import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from calories_mcp.errors import CaloriesError
+
+# `CaloriesError` is re-exported: tools and tests may import it from here or from `errors`.
+__all__ = [
+    "INSTRUCTIONS",
+    "READ_ONLY",
+    "SERVER_NAME",
+    "WRITES_LOCAL_DB",
+    "CaloriesError",
+    "add_tool",
+    "build_server",
+    "main",
+]
 
 SERVER_NAME = "calories-mcp"
 INSTRUCTIONS = (
@@ -33,48 +47,28 @@ WRITES_LOCAL_DB = ToolAnnotations(
 )
 
 
-def _tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Turn domain errors into ToolError with a readable message.
+def add_tool(
+    server: MCPServer,
+    fn: Callable[..., Any],
+    *,
+    annotations: ToolAnnotations = READ_ONLY,
+    **kwargs: Any,
+) -> None:
+    """Register `fn` on `server`, read-only unless `annotations` says otherwise.
 
-    Anything else stays a crash: the SDK shows the model only "Error executing tool <name>".
+    Every other `MCPServer.add_tool` option (description, title, structured_output, meta, ...)
+    passes through unchanged.
     """
-
-    @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return fn(*args, **kwargs)
-        except CaloriesError as error:
-            raise ToolError(str(error)) from error
-
-    return wrapper
-
-
-class ToolSpec(NamedTuple):
-    fn: Callable[..., Any]
-    description: str
-    annotations: ToolAnnotations = READ_ONLY
-
-
-TOOLS: tuple[ToolSpec, ...] = ()
-
-
-def _register(server: MCPServer, spec: ToolSpec) -> None:
-    """Register a tool: always behind `_tool_errors`, read-only unless its spec says not."""
-    server.tool(description=spec.description, annotations=spec.annotations)(_tool_errors(spec.fn))
+    server.add_tool(fn, annotations=annotations, **kwargs)
 
 
 def build_server() -> MCPServer:
-    """The "calories-mcp" server with every tool in `TOOLS`."""
+    """The "calories-mcp" server with every tool registered."""
     server = MCPServer(SERVER_NAME, instructions=INSTRUCTIONS)
-    for spec in TOOLS:
-        _register(server, spec)
+    # Tools are added here: add_tool(server, fn, description=...).
     return server
-
-
-# The stdio server, built at import (tests call its tools directly).
-mcp = build_server()
 
 
 def main() -> None:
     """Run the MCP server over stdio."""
-    mcp.run("stdio")
+    build_server().run("stdio")

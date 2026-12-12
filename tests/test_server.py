@@ -1,10 +1,15 @@
-"""MCP server wiring: name, tool list, annotations and error mapping (no network, no DB)."""
+"""MCP server wiring: name, tool list, annotations and error mapping (no network, no DB).
+
+Tool calls go through the in-process `mcp.Client`, so each test sees the `CallToolResult`
+the model would see, not an exception from `MCPServer.call_tool`.
+"""
 
 import asyncio
 
 import pytest
+from mcp import Client
 from mcp.server import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.types import CallToolResult
 
 from calories_mcp import server
 
@@ -13,23 +18,20 @@ def list_tools(mcp: MCPServer):
     return asyncio.run(mcp.list_tools())
 
 
-def test_server_name():
-    assert server.mcp.name == "calories-mcp"
+def call(mcp: MCPServer, name: str, arguments: dict) -> CallToolResult:
+    async def run() -> CallToolResult:
+        async with Client(mcp) as client:
+            return await client.call_tool(name, arguments)
+
+    return asyncio.run(run())
 
 
-def test_server_has_no_tools_yet():
-    assert list_tools(server.mcp) == []
-    assert list_tools(server.build_server()) == []
-
-
-def _throwaway_server(spec: server.ToolSpec) -> MCPServer:
-    mcp = MCPServer("test")
-    server._register(mcp, spec)
-    return mcp
+def result_text(result: CallToolResult) -> str:
+    return " ".join(block.text for block in result.content)
 
 
 def echo(text: str) -> str:
-    """A throwaway tool for wiring tests."""
+    """A throwaway sync tool for wiring tests."""
     if text == "bad":
         raise server.CaloriesError("No such food in the library")
     if text == "crash":
@@ -37,49 +39,65 @@ def echo(text: str) -> str:
     return text
 
 
-def test_register_defaults_to_read_only():
-    mcp = _throwaway_server(server.ToolSpec(echo, "Echo text."))
+async def echo_async(text: str) -> str:
+    """The same tool as `async def`: the case a sync error wrapper would break."""
+    return echo(text)
 
-    (tool,) = list_tools(mcp)
+
+@pytest.fixture
+def echo_server():
+    """A server with `echo` and `echo_async` registered via `add_tool`; kwargs go to `add_tool`."""
+
+    def make(**kwargs) -> MCPServer:
+        mcp = MCPServer("test")
+        server.add_tool(mcp, echo, description="Echo text.", **kwargs)
+        server.add_tool(mcp, echo_async, **kwargs)
+        return mcp
+
+    return make
+
+
+def test_server_name():
+    assert server.build_server().name == "calories-mcp"
+
+
+def test_server_has_no_tools():
+    assert list_tools(server.build_server()) == []
+
+
+def test_add_tool_defaults_to_read_only(echo_server):
+    tool, async_tool = list_tools(echo_server())
+
     assert tool.name == "echo"
     assert tool.description == "Echo text."
-    assert tool.annotations.read_only_hint is True
-    assert tool.annotations.destructive_hint is False
-    assert tool.annotations.open_world_hint is False
+    assert tool.annotations == async_tool.annotations == server.READ_ONLY
 
 
-def test_register_applies_write_annotations():
-    mcp = _throwaway_server(server.ToolSpec(echo, "Echo text.", server.WRITES_LOCAL_DB))
+def test_add_tool_applies_write_annotations(echo_server):
+    tools = list_tools(echo_server(annotations=server.WRITES_LOCAL_DB))
 
-    (tool,) = list_tools(mcp)
-    assert tool.annotations.read_only_hint is False
-    assert tool.annotations.destructive_hint is False
-    assert tool.annotations.open_world_hint is False
+    assert [tool.annotations for tool in tools] == [server.WRITES_LOCAL_DB] * 2
 
 
-def test_register_returns_the_tool_result():
-    mcp = _throwaway_server(server.ToolSpec(echo, "Echo text."))
-
-    result = asyncio.run(mcp.call_tool("echo", {"text": "hi"}))
+@pytest.mark.parametrize("name", ["echo", "echo_async"])
+def test_tool_returns_its_result(echo_server, name):
+    result = call(echo_server(), name, {"text": "hi"})
 
     assert not result.is_error
-    assert "hi" in str(result.content)
+    assert result_text(result) == "hi"
 
 
-def test_calories_error_becomes_tool_error():
-    mcp = _throwaway_server(server.ToolSpec(echo, "Echo text."))
+@pytest.mark.parametrize("name", ["echo", "echo_async"])
+def test_calories_error_message_reaches_the_model(echo_server, name):
+    result = call(echo_server(), name, {"text": "bad"})
 
-    with pytest.raises(ToolError) as caught:
-        asyncio.run(mcp.call_tool("echo", {"text": "bad"}))
-
-    assert not isinstance(caught.value, UnexpectedToolError)
-    assert str(caught.value).endswith("No such food in the library")
+    assert result.is_error
+    assert result_text(result).endswith("No such food in the library")
 
 
-def test_other_errors_stay_unexpected():
-    mcp = _throwaway_server(server.ToolSpec(echo, "Echo text."))
+def test_other_errors_hide_their_text(echo_server):
+    """The SDK contract we rely on: a crash reaches the model as a generic message only."""
+    result = call(echo_server(), "echo", {"text": "crash"})
 
-    with pytest.raises(UnexpectedToolError) as caught:
-        asyncio.run(mcp.call_tool("echo", {"text": "crash"}))
-
-    assert "internal detail" not in str(caught.value)
+    assert result.is_error
+    assert result_text(result) == "Error executing tool echo"
