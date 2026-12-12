@@ -4,7 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Personal calorie tracker as an MCP server: the owner logs what they ate through Claude (mostly from the phone), and the server keeps a personal food library and diary in SQLite and reports macros (kcal, protein, fat, carbs) per item and per day/week. Part of the owner's Claude "Health" project, next to `~/PycharmProjects/garmin-mcp` — reuse its approaches (uv, ruff, pytest, MCP SDK, Docker, bearer token, error mapping), never import or mix its code.
 
-Status: planning done, no code yet — start with `docs/BACKLOG.md` A1.
+Status: A1 scaffold — the stdio server starts with no tools; next is `docs/BACKLOG.md` A2.
+
+## Commands
+
+```bash
+uv sync                                       # install deps into .venv (Python 3.12, see .python-version)
+uv run pytest                                 # all tests (no network)
+uv run pytest tests/test_server.py::test_name # a single test
+uv run ruff check .                           # lint
+uv run ruff format .                          # format
+uv run calories-mcp                           # run the server over stdio
+```
 
 ## Documentation
 
