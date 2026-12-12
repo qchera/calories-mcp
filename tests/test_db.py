@@ -6,6 +6,7 @@ import stat
 import pytest
 
 from calories_mcp import db
+from calories_mcp.text import normalize_key
 
 TABLES = {"foods", "food_aliases", "recipes", "recipe_items", "entries"}
 
@@ -32,18 +33,28 @@ def add_food(conn, name="Гранола Axa", **columns) -> int:
 def add_recipe(conn, name="Капеліні з фаршем", portions=4.0, cooked_weight_g=None) -> int:
     with conn:
         cursor = conn.execute(
-            "INSERT INTO recipes (name, portions, cooked_weight_g) VALUES (?, ?, ?)",
-            (name, portions, cooked_weight_g),
+            "INSERT INTO recipes (name, name_key, portions, cooked_weight_g) VALUES (?, ?, ?, ?)",
+            (name, normalize_key(name), portions, cooked_weight_g),
         )
     return cursor.lastrowid
 
 
-def add_entry(conn, food_id=None, recipe_id=None, grams=100.0, portions=None) -> int:
+def add_entry(conn, food_id=None, recipe_id=None, grams=100.0, portions=None, **columns) -> int:
+    values = {
+        "eaten_on": "2026-12-13",
+        "eaten_at": "2026-12-13T08:30:00+02:00",
+        "food_id": food_id,
+        "recipe_id": recipe_id,
+        "grams": grams,
+        "portions": portions,
+        "name_snapshot": "x",
+        **columns,
+    }
+    names = ", ".join(values)
+    marks = ", ".join("?" for _ in values)
     with conn:
         cursor = conn.execute(
-            "INSERT INTO entries (eaten_on, eaten_at, food_id, recipe_id, grams, portions,"
-            " name_snapshot) VALUES ('2026-12-13', '2026-12-13T08:30:00+02:00', ?, ?, ?, ?, 'x')",
-            (food_id, recipe_id, grams, portions),
+            f"INSERT INTO entries ({names}) VALUES ({marks})", list(values.values())
         )
     return cursor.lastrowid
 
@@ -98,9 +109,7 @@ def test_failed_migration_rolls_back(tmp_path, monkeypatch):
 
 
 def test_migrations_are_packaged_in_order():
-    versions = [version for version, _ in db.migrations()]
-    assert versions[0] == 1
-    assert versions == sorted(versions)
+    assert [v for v, _ in db.migrations()] == [1]
 
 
 def test_connection_settings(conn):
@@ -131,17 +140,12 @@ def test_deleting_a_food_deletes_its_aliases(conn):
     assert conn.execute("SELECT count(*) FROM food_aliases").fetchone()[0] == 0
 
 
-def test_entry_with_both_food_and_recipe_fails(conn):
-    food_id = add_food(conn)
-    recipe_id = add_recipe(conn)
+@pytest.mark.parametrize("both", [True, False], ids=["both", "neither"])
+def test_entry_needs_exactly_one_of_food_and_recipe(conn, both):
+    ids = {"food_id": add_food(conn), "recipe_id": add_recipe(conn)} if both else {}
 
     with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
-        add_entry(conn, food_id=food_id, recipe_id=recipe_id)
-
-
-def test_entry_with_neither_food_nor_recipe_fails(conn):
-    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
-        add_entry(conn)
+        add_entry(conn, **ids)
 
 
 @pytest.mark.parametrize(
@@ -196,13 +200,62 @@ def test_null_macros_stay_null(conn):
     assert row["created_at"].endswith("Z")
 
 
-def test_entry_snapshot_macros_stay_null(conn):
+@pytest.mark.parametrize("column", ["kcal", "protein", "fat", "carbs"])
+def test_entry_snapshot_macros_cannot_be_negative(conn, column):
     food_id = add_food(conn)
-    add_entry(conn, food_id=food_id)
+    add_entry(conn, food_id=food_id, **{column: 0.0})
 
-    row = conn.execute("SELECT kcal, protein, fat, carbs FROM entries").fetchone()
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        add_entry(conn, food_id=food_id, **{column: -1.0})
 
-    assert tuple(row) == (None,) * 4
+
+@pytest.mark.parametrize(
+    "eaten_at",
+    [
+        "2026-12-13",
+        "2026-12-13 08:30:00+02:00",
+        "2026-12-13T08:30:00Z",
+        "2026-12-13T08:30+02:00",
+        "2026-12-13T08:30:00.123+02:00",
+        "2026-12-13T08:30:00+0200",
+    ],
+)
+def test_entry_eaten_at_must_be_a_time_with_offset(conn, eaten_at):
+    food_id = add_food(conn)
+
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        add_entry(conn, food_id=food_id, eaten_at=eaten_at)
+
+
+@pytest.mark.parametrize("eaten_at", ["2026-12-13T00:30:00+02:00", "2026-06-01T23:59:59-04:00"])
+def test_entry_eaten_at_accepts_a_time_with_offset(conn, eaten_at):
+    add_entry(conn, food_id=add_food(conn), eaten_at=eaten_at)
+
+
+def test_recipe_names_collide_after_normalize_key(conn):
+    add_recipe(conn, "Борщ")
+
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+        add_recipe(conn, "борщ")
+
+
+@pytest.mark.parametrize("table", ["foods", "recipes"])
+def test_update_refreshes_updated_at(conn, table):
+    row_id = add_food(conn) if table == "foods" else add_recipe(conn)
+    old = "2000-01-01T00:00:00Z"
+    with conn:
+        conn.execute(
+            f"UPDATE {table} SET created_at = ?, updated_at = ? WHERE id = ?", (old, old, row_id)
+        )
+    assert conn.execute(f"SELECT updated_at FROM {table}").fetchone()[0] == old
+
+    with conn:
+        conn.execute(f"UPDATE {table} SET name = 'Нова назва' WHERE id = ?", (row_id,))
+
+    created_at, updated_at = conn.execute(f"SELECT created_at, updated_at FROM {table}").fetchone()
+    assert created_at == old
+    assert updated_at != old
+    assert updated_at.endswith("Z") and len(updated_at) == len(old)
 
 
 def test_db_path_honours_env(monkeypatch, tmp_path):

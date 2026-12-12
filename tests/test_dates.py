@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime
 
 import pytest
 
-from calories_mcp.dates import KYIV, now_kyiv, parse_date, today
+from calories_mcp.dates import KYIV, diary_stamp, now_kyiv, parse_date, today
 from calories_mcp.errors import CaloriesError
 
 
@@ -29,9 +29,28 @@ def test_today_rejects_naive_datetimes():
         today(datetime(2026, 12, 13, 0, 30))
 
 
-def test_now_kyiv_is_aware_and_in_kyiv():
+def test_now_kyiv_is_in_kyiv():
     assert now_kyiv().tzinfo is KYIV
-    assert today() == now_kyiv().date()
+
+
+@pytest.mark.parametrize(
+    ("moment", "expected"),
+    [
+        (datetime(2026, 12, 12, 22, 30, tzinfo=UTC), ("2026-12-13", "2026-12-13T00:30:00+02:00")),
+        (
+            datetime(2026, 7, 1, 9, 5, 7, 999, tzinfo=UTC),
+            ("2026-07-01", "2026-07-01T12:05:07+03:00"),
+        ),
+        (datetime(2026, 12, 13, 8, 30, tzinfo=KYIV), ("2026-12-13", "2026-12-13T08:30:00+02:00")),
+    ],
+)
+def test_diary_stamp(moment, expected):
+    assert diary_stamp(moment) == expected
+
+
+def test_diary_stamp_rejects_naive_datetimes():
+    with pytest.raises(ValueError):
+        diary_stamp(datetime(2026, 12, 13, 0, 30))
 
 
 @pytest.mark.parametrize(

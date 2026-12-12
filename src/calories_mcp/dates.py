@@ -25,6 +25,18 @@ def today(now: datetime | None = None) -> date:
     return now.astimezone(KYIV).date()
 
 
+def diary_stamp(moment: datetime) -> tuple[str, str]:
+    """`(eaten_on, eaten_at)` for a diary entry at `moment`: the Kyiv date and Kyiv time.
+
+    `moment` must be aware; a naive one raises ValueError (a programming error, not user input).
+    Example: 2026-12-12 22:30 UTC -> ("2026-12-13", "2026-12-13T00:30:00+02:00").
+    """
+    if moment.tzinfo is None:
+        raise ValueError("diary_stamp() needs an aware datetime, got a naive one")
+    kyiv = moment.astimezone(KYIV)
+    return kyiv.date().isoformat(), kyiv.isoformat(timespec="seconds")
+
+
 def parse_date(value: str, now: datetime | None = None) -> date:
     """Parse "YYYY-MM-DD", "today" or "yesterday" (Kyiv dates) into a date."""
     text = value.strip().lower()

@@ -30,8 +30,8 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     """
     path = path or db_path()
     if not path.parent.exists():
-        path.parent.mkdir(mode=0o700, parents=True)
-        path.parent.chmod(0o700)  # mkdir's mode is masked by the umask
+        path.parent.mkdir(parents=True)
+        path.parent.chmod(0o700)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
@@ -66,9 +66,7 @@ def migrate(conn: sqlite3.Connection) -> int:
     known = migrations()
     if current > len(known):
         raise RuntimeError(f"Database schema {current} is newer than this code ({len(known)})")
-    for version, migration in known:
-        if version <= current:
-            continue
+    for version, migration in known[current:]:
         sql = migration.read_text(encoding="utf-8")
         try:
             # executescript commits any pending transaction first, then runs the script as is.

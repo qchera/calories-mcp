@@ -12,6 +12,7 @@ from mcp.server import MCPServer
 from mcp.types import CallToolResult
 
 from calories_mcp import server
+from calories_mcp.errors import CaloriesError
 
 
 def list_tools(mcp: MCPServer):
@@ -33,7 +34,7 @@ def result_text(result: CallToolResult) -> str:
 def echo(text: str) -> str:
     """A throwaway sync tool for wiring tests."""
     if text == "bad":
-        raise server.CaloriesError("No such food in the library")
+        raise CaloriesError("No such food in the library")
     if text == "crash":
         raise RuntimeError("internal detail")
     return text
