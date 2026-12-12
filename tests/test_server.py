@@ -48,10 +48,10 @@ async def echo_async(text: str) -> str:
 def echo_server():
     """A server with `echo` and `echo_async` registered via `add_tool`; kwargs go to `add_tool`."""
 
-    def make(**kwargs) -> MCPServer:
+    def make(annotations=server.READ_ONLY, **kwargs) -> MCPServer:
         mcp = MCPServer("test")
-        server.add_tool(mcp, echo, description="Echo text.", **kwargs)
-        server.add_tool(mcp, echo_async, **kwargs)
+        server.add_tool(mcp, echo, annotations=annotations, description="Echo text.", **kwargs)
+        server.add_tool(mcp, echo_async, annotations=annotations, **kwargs)
         return mcp
 
     return make
@@ -65,12 +65,18 @@ def test_server_has_no_tools():
     assert list_tools(server.build_server()) == []
 
 
-def test_add_tool_defaults_to_read_only(echo_server):
+def test_add_tool_applies_read_only_annotations(echo_server):
     tool, async_tool = list_tools(echo_server())
 
     assert tool.name == "echo"
     assert tool.description == "Echo text."
     assert tool.annotations == async_tool.annotations == server.READ_ONLY
+
+
+def test_add_tool_requires_annotations():
+    """No default: a write or delete tool must not be advertised as read-only by omission."""
+    with pytest.raises(TypeError):
+        server.add_tool(MCPServer("test"), echo, description="Echo text.")
 
 
 def test_add_tool_applies_write_annotations(echo_server):
