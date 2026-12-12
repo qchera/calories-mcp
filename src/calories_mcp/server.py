@@ -1,7 +1,7 @@
 """MCP server entry point: the `MCPServer` named "calories-mcp".
 
 `calories-mcp` runs it over stdio. No tools are registered yet; later tasks register each one
-in `build_server()` through `add_tool`, which makes it read-only unless told otherwise.
+in `build_server()` through `add_tool`, which requires its annotations explicitly (no default).
 
 Errors: a tool raises `CaloriesError` for a failure the model or the user can act on, and its
 message reaches the model as a tool error. Any other exception is a crash: the SDK shows the
@@ -25,10 +25,13 @@ INSTRUCTIONS = (
     "carbs per item and per day."
 )
 
+# Tool annotations. Every tool passes one to `add_tool` explicitly: there is no default, so a
+# write or delete tool cannot be advertised as read-only by omission. A tool that deletes or
+# overwrites data passes its own annotations with destructive_hint=True.
+
 # Reads the local database only.
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
-# Changes the local database (adds or edits rows). Not destructive by default: a tool that
-# deletes or overwrites data passes its own annotations with destructive_hint=True.
+# Changes the local database (adds or edits rows), not destructive (see above for deleting tools).
 WRITES_LOCAL_DB = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
 )
@@ -45,10 +48,10 @@ def add_tool(
     server: MCPServer,
     fn: Callable[..., Any],
     *,
-    annotations: ToolAnnotations = READ_ONLY,
+    annotations: ToolAnnotations,
     **kwargs: Any,
 ) -> None:
-    """Register `fn` on `server`, read-only unless `annotations` says otherwise.
+    """Register `fn` on `server` with the given `annotations` (required, no default).
 
     Every other `MCPServer.add_tool` option (description, title, structured_output, meta, ...)
     passes through unchanged.
@@ -59,7 +62,7 @@ def add_tool(
 def build_server() -> MCPServer:
     """The "calories-mcp" server with every tool registered."""
     server = MCPServer(SERVER_NAME, instructions=INSTRUCTIONS)
-    # Tools are added here: add_tool(server, fn, description=...).
+    # Tools are added here: add_tool(server, fn, annotations=READ_ONLY, description=...).
     return server
 
 
