@@ -16,6 +16,8 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from calories_mcp.errors import CaloriesError
+
 SERVER_NAME = "calories-mcp"
 INSTRUCTIONS = (
     "Personal calorie tracker: the owner's food library and diary with kcal, protein, fat and "
@@ -29,10 +31,6 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_wo
 WRITES_LOCAL_DB = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
 )
-
-
-class CaloriesError(Exception):
-    """A domain error the model or the user can act on; its message reaches the model."""
 
 
 def _tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
