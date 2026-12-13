@@ -1,6 +1,7 @@
 """MCP server entry point: the `MCPServer` named "calories-mcp".
 
-`calories-mcp` runs it over stdio. `build_server()` migrates the database once and registers
+`calories-mcp` runs it over stdio; `calories-mcp --http` serves it over Streamable HTTP behind a
+bearer token (`calories_mcp.remote`). `build_server()` migrates the database once and registers
 every tool from `calories_mcp.tools` through `add_tool`, which requires its annotations
 explicitly (no default).
 
@@ -13,6 +14,7 @@ breaks the client connection. `MCPServer()` itself configures the root logger wi
 handler; never `print`.
 """
 
+import argparse
 from collections.abc import Callable
 from contextlib import closing
 from typing import Any
@@ -205,6 +207,18 @@ def build_server() -> MCPServer:
     return server
 
 
-def main() -> None:
-    """Run the MCP server over stdio."""
-    build_server().run("stdio")
+def main(argv: list[str] | None = None) -> None:
+    """Run the MCP server: over stdio by default, over Streamable HTTP with `--http`."""
+    parser = argparse.ArgumentParser(prog="calories-mcp", description="Calorie tracker MCP server")
+    parser.add_argument(
+        "--http",
+        action="store_true",
+        help="serve over Streamable HTTP at /mcp with bearer auth (CALORIES_MCP_TOKEN)",
+    )
+    args = parser.parse_args(argv)
+    if args.http:
+        from calories_mcp import remote
+
+        remote.run()
+    else:
+        build_server().run("stdio")
