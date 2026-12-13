@@ -35,6 +35,7 @@ claude.ai (сервери Anthropic) ──HTTPS──▶ Funnel ▶ вузол 
   - `calories-mcp` — образ із [`Dockerfile`](../../Dockerfile): користувач `10002` (у garmin-mcp — `10001`, щоб процеси двох проєктів не мали доступу до файлів одне одного), файлова система лише для читання, `tmpfs /tmp`, без capabilities, `no-new-privileges`, Docker HEALTHCHECK опитує `/health`.
   - писати можна лише в `/data` — це **тека** `/var/lib/calories-mcp` хоста, а не файл бази: SQLite у режимі WAL кладе поряд з `calories.db` файли `calories.db-wal` і `calories.db-shm`. `create_host_path: false` — Docker теку сам не створює (вона була б від root, і сервер не зміг би писати).
   - обидва: `mem_limit: 256m`, `pids_limit`, `restart: unless-stopped`, логи обмежено 3 файлами × 10 МБ (≈30 МБ на контейнер).
+  - з етапу C є третій сервіс, `bot` — Telegram-бот `calories-mcp-bot` (D16): той самий образ, лише читає ту саму базу, власна мережа `calories-mcp-bot`, без портів. Розділ 12.
 - [`deploy/docker/serve.json`](../../deploy/docker/serve.json) — Serve/Funnel: HTTPS на 443 → `http://calories-mcp:8000`, `AllowFunnel` увімкнено; `${TS_CERT_DOMAIN}` контейнер підставляє сам.
 - [`deploy/tailscale-policy-snippet.hujson`](../../deploy/tailscale-policy-snippet.hujson) — Funnel дозволено лише `tag:calories-mcp`.
 - Мережа не `internal`, бо серверу потрібні Open Food Facts і USDA; вихідний доступ не відкриває вхідного. До `<IP контейнера>:8000` дістаються лише сам хост (через bridge; `/mcp` однаково вимагає токен) і сайдкар; інші мережі Docker (`realbaza-web`, `garmin-mcp`) — ні, публічний IP — ні.
@@ -361,6 +362,83 @@ cd /opt/calories-mcp && … down          # з -v — ще й стерти ст�
 Далі в адмінці Tailscale: Machines → `calories-mcp` → Remove; за бажанням — прибрати `tag:calories-mcp` і його `nodeAttrs` з політики. База в `/var/lib/calories-mcp` лишається: це особисті дані, їх не видаляти без окремого рішення власника.
 
 Прибрати лише таймер бекапу: `sudo systemctl disable --now calories-mcp-backup.timer`, `sudo rm /etc/systemd/system/calories-mcp-backup.service /etc/systemd/system/calories-mcp-backup.timer`, `sudo systemctl daemon-reload`. Теку `/var/lib/calories-mcp/backups` і копії на Mac це не зачіпає: це теж особисті дані, вони не видаляються без рішення власника; `… down` (і з `-v`) їх не видаляє — це bind-тека, не volume. Сайт і garmin-mcp відкат не зачіпає: окремий проєкт Compose, окрема мережа, окремий вузол.
+
+## 12. Telegram-бот (C2)
+
+Рішення D6 і D16: бот `calories-mcp-bot` показує `/today` і `/week` таблицями й нічого не записує. Він сам опитує Telegram (long polling, `getUpdates`), тож вхідних з'єднань, портів і Funnel у нього немає — лише вихідні запити до `api.telegram.org`. Відповідає тільки на chat id власника; повідомлення з інших чатів лишаються без відповіді.
+
+- Сервіс `bot` у [`compose.yaml`](../../deploy/docker/compose.yaml): той самий образ `calories-mcp:local`, `entrypoint: ["calories-mcp-bot"]`, той самий захист, що в `calories-mcp` (`read_only`, `10002:10002`, `cap_drop: ALL`, `no-new-privileges`, логи 3 × 10 МБ, `TZ: Europe/Kyiv`, `unless-stopped`), власна bridge-мережа `calories-mcp-bot` — до сервера й сайдкара доступу немає. HEALTHCHECK образу вимкнено: він опитує `/health` сервера, а бот нічого не слухає; тож у `… ps` біля `bot` немає `(healthy)` — це очікувано.
+- `/data` — той самий bind `/var/lib/calories-mcp`, доступний для запису: базу бот відкриває лише для читання (`mode=ro`), але SQLite у режимі WAL і такому з'єднанню потрібен файл `calories.db-shm` (без нього — створити). Сам файл бази бот не змінює.
+- Секрети — окремий файл `/etc/calories-mcp/telegram.env` (`CALORIES_MCP_TELEGRAM_TOKEN`, `CALORIES_MCP_TELEGRAM_CHAT_ID`): токена бота немає в середовищі MCP-сервера, а bearer-токена й ключа USDA — у бота.
+
+### 12.1. Токен і chat id (на Mac)
+
+1. Токен бота — від @BotFather (бот той самий, що в перевірці C1, або новий: `/newbot`). Збережіть у менеджер паролів (запис «calories-mcp telegram bot token»).
+2. Chat id власника — ціле число. Якщо його немає з C1: напишіть боту будь-що з телефона, потім на Mac (до запуску бота на сервері: поки він опитує, `getUpdates` відповідає 409):
+
+```bash
+read -s T            # окремою командою: вставте токен бота, Enter
+# Токен у URL, тож URL іде в curl через stdin (`-K -`, конфіг curl), а не аргументом: аргументи видно в `ps` (правило 4).
+printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$T" | curl -s -K - \
+  | python3 -c 'import sys, json; print({u["message"]["chat"]["id"] for u in json.load(sys.stdin)["result"] if "message" in u})'
+unset T              # {123456789} — це і є chat id
+```
+
+### 12.2. Файл змінних бота
+
+```bash
+ssh -t deploy@realbaza 'sudo install -m 600 -o root -g root /dev/null /etc/calories-mcp/telegram.env && sudo nano /etc/calories-mcp/telegram.env'
+```
+
+Вміст:
+
+```ini
+CALORIES_MCP_TELEGRAM_TOKEN=<токен бота з менеджера паролів>
+CALORIES_MCP_TELEGRAM_CHAT_ID=<chat id з 12.1>
+```
+
+`CALORIES_MCP_DB` і `TZ` задані в `compose.yaml` — сюди їх не пишіть. Перевірка (лише назви):
+
+```bash
+sudo ls -la /etc/calories-mcp                   # -rw------- root root telegram.env
+sudo sed 's/=.*/=…/' /etc/calories-mcp/telegram.env
+```
+
+### 12.3. Запуск
+
+```bash
+cd /opt/calories-mcp && git pull --ff-only
+… up -d --build                                 # новий образ із calories-mcp-bot; сервер перестворюється (кілька секунд)
+… ps                                            # bot: Up (без «healthy» — так і має бути), PORTS порожньо; calories-mcp: (healthy)
+… logs --tail=20 bot                            # «calories-mcp-bot started; polling Telegram»
+… logs bot | grep -cE '[0-9]{6,}:[A-Za-z0-9_-]{30,}|api\.telegram\.org'   # 0: ні токена, ні URL з ним
+```
+
+### 12.4. Перевірка з телефона
+
+| Перевірка | Як | Очікувано |
+|---|---|---|
+| Сьогодні | надіслати боту `/today` | таблиця «Продукт · г · ккал · Б · Ж · В» і жирний рядок «Разом»; цифри ті самі, що `get_day` у Claude (бот показує їх з одним знаком після крапки, невідоме — «—»); порожній день — один рядок тексту |
+| Тиждень | `/week` | 7 рядків днів і жирне «Середнє», як `get_week` у Claude |
+| Довідка | будь-який інший текст | «Команди: /today …, /week …» |
+| Меню команд | кнопка «/» у чаті | `/today`, `/week` (може з'явитися не одразу) |
+| Чужий чат (за бажанням) | написати боту з іншого акаунта | відповіді немає; у `… logs bot` — `ignored an update from another chat` без тексту |
+| Лише читання | `sudo ls -la /var/lib/calories-mcp` до й після команд | `calories.db` не змінився (розмір, час); поряд, як і раніше, `-wal` і `-shm` |
+| Ліміти й перезапуск | `sudo docker inspect -f '{{.Name}} {{.HostConfig.RestartPolicy.Name}} {{.HostConfig.LogConfig}} {{.HostConfig.ReadonlyRootfs}}' $(… ps -q bot)` | `unless-stopped {json-file map[max-file:3 max-size:10m]} true` |
+
+### 12.5. Обслуговування бота
+
+- **Ротація токена:** @BotFather → `/revoke` → новий токен у менеджер паролів → `sudo nano /etc/calories-mcp/telegram.env` → `… up -d --force-recreate bot` (`env_file` читається лише під час створення контейнера).
+- **Зупинити бота:** `… stop bot` (наступний `… up -d` запустить знову).
+
+| Симптом | Що робити |
+|---|---|
+| `bot` перезапускається з кодом 2 | У `telegram.env` немає змінної або вона непридатна (токен не вигляду `<цифри>:<секрет>`, chat id не ціле число) — `… logs bot` називає змінну (значення там не буде) |
+| `bot` виходить з кодом 1, у логах `Telegram rejected the bot token (401)` | Токен відкликано або вставлено не той — новий токен, як у «Ротації» |
+| У логах `getUpdates conflict (409)` | Цим токеном опитує ще хтось (наприклад, `uv run calories-mcp-bot` на Mac) або задано webhook — зупиніть інший процес; бот сам повторює кожні 30 с |
+| `Telegram unavailable (…)` | Мережа чи Telegram тимчасово; бот повторює кожні 5 с. Постійно — `curl -sS -o /dev/null -w '%{http_code}\n' https://api.telegram.org/` з хоста |
+| Бот відповідає «Не вдалося прочитати щоденник» | `… logs bot` (тип помилки); права теки — як для `unable to open database file` у розділі 9 |
+| Бот мовчить на `/today` | Не той chat id у `telegram.env` (у логах `ignored an update from another chat`) — chat id з 12.1 |
 
 ## Після деплою
 

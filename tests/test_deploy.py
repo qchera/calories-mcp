@@ -1,4 +1,4 @@
-"""Checks of the deploy files (Docker, B2; systemd backup units, B3), as plain text: no YAML parser is installed, and none is
+"""Checks of the deploy files (Docker, B2; systemd backup units, B3; the bot service, C2), as plain text: no YAML parser is installed, and none is
 added for this (CLAUDE.md: ask before adding a dependency). The reasons behind each setting are
 in the comments of deploy/docker/compose.yaml and in docs/deploy/hetzner.md."""
 
@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from calories_mcp import backup, dates, db, remote, usda
+from calories_mcp import backup, bot, dates, db, remote, usda
 
 ROOT = Path(__file__).parent.parent
 COMPOSE = ROOT / "deploy" / "docker" / "compose.yaml"
@@ -25,8 +25,10 @@ RUNBOOK = ROOT / "docs" / "deploy" / "hetzner.md"
 SYSTEMD = ROOT / "deploy" / "systemd"
 BACKUP_SERVICE = (SYSTEMD / "calories-mcp-backup.service").read_text()
 BACKUP_TIMER = (SYSTEMD / "calories-mcp-backup.timer").read_text()
-SERVER, SIDECAR = "calories-mcp", "tailscale"
-SERVICES = [SIDECAR, SERVER]
+SERVER, SIDECAR, BOT = "calories-mcp", "tailscale", "bot"
+SERVICES = [SIDECAR, SERVER, BOT]
+# The services running the project image (the server and the bot): same user and hardening.
+APP_SERVICES = [SERVER, BOT]
 
 
 def service_names(text: str) -> list[str]:
@@ -74,13 +76,14 @@ def without_comments(text: str) -> str:
     return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
 
 
-def test_the_services_are_the_sidecar_and_the_server():
+def test_the_services_are_the_sidecar_the_server_and_the_bot():
     assert service_names(COMPOSE_TEXT) == SERVICES
 
 
-def test_calories_mcp_runs_in_the_owners_time_zone():
+@pytest.mark.parametrize("name", APP_SERVICES)
+def test_the_app_services_run_in_the_owners_time_zone(name):
     """TZ agrees with dates.KYIV (garmin-mcp without TZ showed the wrong day at 01:30 Kyiv)."""
-    assert env(SERVER)["TZ"] == str(dates.KYIV)
+    assert env(name)["TZ"] == str(dates.KYIV)
 
 
 def test_the_server_listens_in_its_container_and_keeps_the_database_under_data():
@@ -98,11 +101,15 @@ def test_no_secret_values_in_compose():
     """Secrets come only from the env_files under /etc/calories-mcp; see compose.yaml."""
     text = without_comments(COMPOSE_TEXT)
 
-    for name in (remote.TOKEN_ENV, usda.KEY_ENV, "TS_AUTHKEY"):
+    for name in (remote.TOKEN_ENV, usda.KEY_ENV, "TS_AUTHKEY", bot.TOKEN_ENV, bot.CHAT_ID_ENV):
         assert name not in text, name
     assert block_lines(key_block(service_block(SERVER), "env_file")) == ["- /etc/calories-mcp/env"]
     assert block_lines(key_block(service_block(SIDECAR), "env_file")) == [
         "- /etc/calories-mcp/tailscale.env"
+    ]
+    # Its own file: the bot token is not in the MCP server's environment (compose.yaml).
+    assert block_lines(key_block(service_block(BOT), "env_file")) == [
+        "- /etc/calories-mcp/telegram.env"
     ]
 
 
@@ -147,8 +154,9 @@ def test_the_sidecar_hostname_differs_from_every_service_name():
     assert re.search(r"--advertise-tags=tag:calories-mcp\b", env(SIDECAR)["TS_EXTRA_ARGS"])
 
 
-def test_calories_mcp_is_unprivileged_and_read_only():
-    service = service_block(SERVER)
+@pytest.mark.parametrize("name", APP_SERVICES)
+def test_the_app_services_are_unprivileged_and_read_only(name):
+    service = service_block(name)
 
     assert scalar(service, "user") == "10002:10002"
     assert scalar(service, "read_only") == "true"
@@ -156,9 +164,11 @@ def test_calories_mcp_is_unprivileged_and_read_only():
     assert block_lines(key_block(service, "cap_drop")) == ["- ALL"]
 
 
-def test_data_is_a_bound_directory_that_docker_does_not_create():
-    """The directory (SQLite's WAL files), never created by Docker as root; why: compose.yaml."""
-    assert block_lines(key_block(service_block(SERVER), "volumes")) == [
+@pytest.mark.parametrize("name", APP_SERVICES)
+def test_data_is_a_bound_directory_that_docker_does_not_create(name):
+    """The directory (SQLite's WAL files), never created by Docker as root; why: compose.yaml.
+    The bot's bind is writable too, for WAL's -shm; its connection is read-only (bot.py)."""
+    assert block_lines(key_block(service_block(name), "volumes")) == [
         "- type: bind",
         "  source: /var/lib/calories-mcp",
         "  target: /data",
@@ -372,3 +382,42 @@ def test_each_restore_snapshots_into_its_own_directory():
     directory = match.group(1).strip('"')
     assert directory.startswith("/data/before-restore-")
     assert "$(date +%Y%m%d-%H%M%S)" in directory
+
+
+def test_the_bot_runs_the_packaged_bot_script_on_the_servers_database():
+    service = service_block(BOT)
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+
+    assert pyproject["project"]["scripts"][bot.PROG] == "calories_mcp.bot:main"
+    assert re.search(rf'^    entrypoint: \["{re.escape(bot.PROG)}"\]\s*$', service, re.MULTILINE)
+    assert scalar(service, "image") == scalar(service_block(SERVER), "image")
+    assert env(BOT)[db.DB_ENV] == env(SERVER)[db.DB_ENV]
+    assert set(env(BOT)) == {db.DB_ENV, "TZ"}
+
+
+def test_the_bot_has_no_inherited_http_healthcheck():
+    """The image's HEALTHCHECK polls the server's /health; the bot serves nothing."""
+    assert block_lines(key_block(service_block(BOT), "healthcheck")) == ["disable: true"]
+
+
+def test_the_bot_is_on_its_own_network():
+    """Outbound only: not on the server's network, so it cannot reach :8000 or the sidecar."""
+    assert block_lines(key_block(service_block(BOT), "networks")) == ["- calories-mcp-bot"]
+    networks = re.search(r"^networks:\n((?:  .*\n|\s*\n)*)", COMPOSE_TEXT, re.MULTILINE)
+    assert networks
+    assert re.findall(r"^  ([A-Za-z0-9_.-]+):", networks.group(1), re.MULTILINE) == [
+        "calories-mcp",
+        "calories-mcp-bot",
+    ]
+
+
+def test_the_runbook_never_puts_the_bot_token_in_command_arguments():
+    """The bot token is part of the Bot API URL: the runbook gives curl that URL on stdin
+    (`printf … | curl -K -`, printf is a shell builtin), never as an argument (rule 4)."""
+    lines = RUNBOOK.read_text().splitlines()
+    with_url = [line.strip() for line in lines if "api.telegram.org/bot" in line]
+
+    assert with_url
+    for line in with_url:
+        assert line.startswith("printf "), line
+        assert re.search(r"\|\s*curl\b.*\s-K\s+-(\s|$)", line), line

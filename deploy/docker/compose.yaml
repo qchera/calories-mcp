@@ -2,7 +2,7 @@
 #
 #   docker compose -f deploy/docker/compose.yaml up -d --build
 #
-# Two containers on their own compose bridge network `calories-mcp` (not `internal`:
+# Two containers (plus `bot`, below) on their own compose bridge network `calories-mcp` (not `internal`:
 # calories-mcp needs outbound internet for Open Food Facts and USDA FoodData Central), each
 # restartable on its own:
 # - `tailscale`: a separate tailnet node `calories-mcp` (tag:calories-mcp) that publishes
@@ -24,6 +24,11 @@
 # and its CLI reads env_file as root.
 #   /etc/calories-mcp/tailscale.env  TS_AUTHKEY
 #   /etc/calories-mcp/env            CALORIES_MCP_TOKEN, USDA_FDC_API_KEY
+#   /etc/calories-mcp/telegram.env   CALORIES_MCP_TELEGRAM_TOKEN, CALORIES_MCP_TELEGRAM_CHAT_ID
+#
+# A third container, `bot` (stage C, D16): the read-only Telegram bot `calories-mcp-bot`. It
+# long-polls api.telegram.org (outbound only, nothing listens), on its own bridge network
+# `calories-mcp-bot`, so it cannot reach the server's :8000 or the sidecar.
 
 name: calories-mcp
 
@@ -111,8 +116,57 @@ services:
     pids_limit: 128
     restart: unless-stopped
 
+  bot:
+    # The same image as calories-mcp (built once; a second build is a full cache hit).
+    build: ../..
+    image: calories-mcp:local
+    entrypoint: ["calories-mcp-bot"]
+    # The image's HEALTHCHECK polls the HTTP server's /health, which this container does not
+    # run: it would always be "unhealthy". No healthcheck of its own: a crash is a restart
+    # (restart policy), Telegram failures are logged and retried inside the loop, and a cheap
+    # check (e.g. a heartbeat file) would not prove more than `docker compose logs bot` does.
+    healthcheck:
+      disable: true
+    networks:
+      - calories-mcp-bot
+    # A separate file, not /etc/calories-mcp/env: the bot token stays out of the MCP server's
+    # environment, and the bearer token and USDA key stay out of the bot's.
+    env_file:
+      - /etc/calories-mcp/telegram.env
+    environment:
+      CALORIES_MCP_DB: /data/calories.db
+      # The bot computes "today" in Europe/Kyiv in code; TZ keeps log timestamps in step.
+      TZ: Europe/Kyiv
+    user: "10002:10002"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      # The same directory as calories-mcp. The bot opens the database read-only (mode=ro) and
+      # never writes it, but the mount stays writable: a read-only connection to a WAL database
+      # still uses calories.db-shm (and creates it if missing), so it fails on a read-only bind.
+      - type: bind
+        source: /var/lib/calories-mcp
+        target: /data
+        bind:
+          create_host_path: false
+    # Log cap: see `tailscale` above.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    mem_limit: 256m
+    pids_limit: 64
+    restart: unless-stopped
+
 networks:
   calories-mcp: # the default bridge driver
+  calories-mcp-bot: # the bot's own bridge: outbound internet only
 
 volumes:
   tailscale-state:
