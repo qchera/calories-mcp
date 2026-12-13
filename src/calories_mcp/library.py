@@ -11,13 +11,14 @@ alias: a renamed food would keep its old name as a stale alias.
 
 import sqlite3
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Literal, get_args
 
 from calories_mcp.errors import CaloriesError
 from calories_mcp.text import normalize_key
 
 MACROS = ("kcal", "protein", "fat", "carbs")
-SOURCES = ("off", "usda", "label", "estimate")
+Source = Literal["off", "usda", "label", "estimate"]
+SOURCES: tuple[str, ...] = get_args(Source)
 # Columns update_food may change, besides aliases.
 EDITABLE = ("name", "brand", "barcode", *MACROS, "serving_g", "source", "source_ref", "verified")
 FIND_LIMIT = 10
@@ -48,6 +49,8 @@ def _clean(text: str | None) -> str | None:
 
 
 def _check_values(values: dict[str, Any]) -> None:
+    if "name" in values and values["name"] is None:
+        raise CaloriesError("A name can't be empty")
     for field in MACROS:
         if values.get(field) is not None and values[field] < 0:
             raise CaloriesError(f"{field} can't be negative")
@@ -55,8 +58,6 @@ def _check_values(values: dict[str, Any]) -> None:
         raise CaloriesError("serving_g must be greater than 0")
     if "source" in values and values["source"] not in SOURCES:
         raise CaloriesError(f"source must be one of {', '.join(SOURCES)}")
-    if "name" in values and values["name"] is None:
-        raise CaloriesError("A name can't be empty")
 
 
 def _check_barcode_free(conn: sqlite3.Connection, barcode: str | None, food_id: int | None) -> None:
@@ -76,12 +77,17 @@ def _alias_keys(aliases: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(normalize_key(alias) for alias in aliases))
 
 
-def get_food(conn: sqlite3.Connection, food_id: int) -> dict[str, Any]:
-    """The food as returned to the model: per-100 g macros, serving, source and aliases."""
+def food_row(conn: sqlite3.Connection, food_id: int) -> sqlite3.Row:
+    """The food's database row; an unknown id is a CaloriesError."""
     row = conn.execute("SELECT * FROM foods WHERE id = ?", (food_id,)).fetchone()
     if row is None:
         raise CaloriesError(f"No food with id {food_id} in the library")
-    return _food_out(conn, row)
+    return row
+
+
+def get_food(conn: sqlite3.Connection, food_id: int) -> dict[str, Any]:
+    """The food as returned to the model: per-100 g macros, serving, source and aliases."""
+    return _food_out(conn, food_row(conn, food_id))
 
 
 def _food_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
@@ -122,7 +128,6 @@ def save_food(
     aliases: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Add a food (nutrients per 100 g) with its aliases; a taken barcode is an error."""
-    normalize_key(name)  # Rejects an empty name with a CaloriesError.
     values = {
         "name": _clean(name),
         "brand": _clean(brand),
@@ -168,16 +173,14 @@ def update_food(
     values = {field: value for field, value in changes.items() if value is not None}
     for field in ("name", "brand", "barcode", "source_ref"):
         if field in values:
-            if field == "name":
-                normalize_key(values[field])
-            values[field] = _clean(values[field])
+            values[field] = _clean(values[field])  # A blank name becomes None: rejected below.
     if "verified" in values:
         values["verified"] = int(values["verified"])
     add_keys, remove_keys = _alias_keys(add_aliases), _alias_keys(remove_aliases)
     if not values and not add_keys and not remove_keys:
         raise CaloriesError("Nothing to change: give at least one field or alias")
     _check_values(values)
-    get_food(conn, food_id)  # Unknown id -> CaloriesError.
+    food_row(conn, food_id)  # Unknown id -> CaloriesError.
     with conn:
         if values:
             _check_barcode_free(conn, values.get("barcode"), food_id)

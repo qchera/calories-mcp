@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from calories_mcp.dates import KYIV, diary_stamp, now_kyiv, today
 from calories_mcp.errors import CaloriesError
-from calories_mcp.library import MACROS, round1
+from calories_mcp.library import MACROS, food_row, round1
 
 WEEK_DAYS = 7
 
@@ -94,9 +94,7 @@ def log(
     eaten_on, eaten_at = _stamp(day, now)
     rows = []
     for item in items:
-        food = conn.execute("SELECT * FROM foods WHERE id = ?", (item.food_id,)).fetchone()
-        if food is None:
-            raise CaloriesError(f"No food with id {item.food_id} in the library")
+        food = food_row(conn, item.food_id)
         grams = item.grams
         if grams is None:
             if food["serving_g"] is None:
@@ -117,8 +115,9 @@ def log(
             ).lastrowid
             for row in rows
         ]
-    logged = [_entry_out(_get_entry(conn, entry_id)) for entry_id in ids]
-    return {"logged": logged, "day": get_day(conn, date.fromisoformat(eaten_on))}
+    day_out = get_day(conn, date.fromisoformat(eaten_on))
+    by_id = {entry["id"]: entry for entry in day_out["entries"]}
+    return {"logged": [by_id[entry_id] for entry_id in ids], "day": day_out}
 
 
 def edit_entry(

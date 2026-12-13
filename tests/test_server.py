@@ -7,6 +7,7 @@ the model would see, not an exception from `MCPServer.call_tool`.
 
 import asyncio
 import json
+from contextlib import closing
 
 import pytest
 from mcp import Client
@@ -102,11 +103,8 @@ def test_read_tools_are_read_only_and_only_delete_is_destructive():
 def test_build_server_migrates_the_database(tmp_db):
     server.build_server()
 
-    conn = db.connect(tmp_db)
-    try:
+    with closing(db.connect(tmp_db)) as conn:
         assert db.schema_version(conn) == len(db.migrations())
-    finally:
-        conn.close()
 
 
 def test_add_tool_applies_read_only_annotations(echo_server):

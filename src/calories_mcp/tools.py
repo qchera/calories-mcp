@@ -7,29 +7,28 @@ the tool's input schema; docstrings are not used as descriptions (see `server.TO
 """
 
 import sqlite3
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
-from typing import Annotated, Any, Literal
+from contextlib import closing
+from typing import Annotated, Any
 
 from pydantic import Field
 
 from calories_mcp import db, diary, library
 from calories_mcp.dates import parse_date
 from calories_mcp.diary import LogItem
+from calories_mcp.library import Source
 
-Source = Literal["off", "usda", "label", "estimate"]
 Per100 = Annotated[
     float | None, Field(ge=0, description="Per 100 g; null if unknown (never guess 0)")
 ]
+# update_food: null means "keep the current value", not "unknown".
+NewPer100 = Annotated[float | None, Field(ge=0, description="Per 100 g")]
 DateArg = Annotated[
     str | None, Field(description='YYYY-MM-DD, "today" or "yesterday" (Kyiv); default today')
 ]
 
 
-@contextmanager
-def _connection() -> Iterator[sqlite3.Connection]:
-    with closing(db.connect()) as conn:
-        yield conn
+def _connection() -> closing[sqlite3.Connection]:
+    return closing(db.connect())
 
 
 def _day(value: str | None):
@@ -78,10 +77,10 @@ def update_food(
     name: str | None = None,
     brand: str | None = None,
     barcode: str | None = None,
-    kcal: Annotated[float | None, Field(ge=0, description="Per 100 g")] = None,
-    protein: Annotated[float | None, Field(ge=0, description="Per 100 g")] = None,
-    fat: Annotated[float | None, Field(ge=0, description="Per 100 g")] = None,
-    carbs: Annotated[float | None, Field(ge=0, description="Per 100 g")] = None,
+    kcal: NewPer100 = None,
+    protein: NewPer100 = None,
+    fat: NewPer100 = None,
+    carbs: NewPer100 = None,
     serving_g: Annotated[float | None, Field(gt=0)] = None,
     source: Source | None = None,
     source_ref: str | None = None,
