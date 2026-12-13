@@ -9,6 +9,7 @@ on a new database at once: each migration takes the write lock first and re-read
 import os
 import re
 import sqlite3
+import time
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -18,6 +19,8 @@ DEFAULT_DB_PATH = Path("~/.local/share/calories-mcp/calories.db")
 
 # How long a connection waits for another one's lock before "database is locked".
 BUSY_TIMEOUT_S = 5
+# Pause between tries to switch a new database to WAL (that switch does not wait by itself).
+_WAL_RETRY_S = 0.05
 
 _MIGRATION_NAME = re.compile(r"([0-9]{4})_[a-z0-9_]+\.sql")
 
@@ -43,8 +46,28 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_S)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
+    _use_wal(conn)
     return conn
+
+
+def _use_wal(conn: sqlite3.Connection) -> None:
+    """Switch the journal to WAL, retrying while another connection holds the write lock.
+
+    Changing the journal mode fails with "database is locked" at once, without the busy
+    timeout, if another process is writing (e.g. migrating the same new file). So it is
+    retried every `_WAL_RETRY_S` until `BUSY_TIMEOUT_S` has passed, then the error is raised.
+    """
+    if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+        return
+    deadline = time.monotonic() + BUSY_TIMEOUT_S
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as error:
+            if "database is locked" not in str(error) or time.monotonic() >= deadline:
+                raise
+        time.sleep(_WAL_RETRY_S)
 
 
 def migrations() -> list[tuple[int, Traversable]]:

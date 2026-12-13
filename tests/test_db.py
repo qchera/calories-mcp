@@ -2,6 +2,7 @@
 
 import sqlite3
 import stat
+import threading
 from pathlib import Path
 
 import pytest
@@ -350,3 +351,21 @@ def test_connect_when_another_process_creates_the_directory_first(monkeypatch, t
     assert path.exists()
     # Not ours: its mode is left as the other process set it.
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o755
+
+
+def test_connect_waits_to_switch_a_new_database_to_wal(tmp_path):
+    path = tmp_path / "calories.db"
+    holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    # Another process holds the write lock on the brand-new file: changing the journal mode
+    # then fails at once, without waiting for the busy timeout.
+    holder.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.2, holder.execute, ["COMMIT"])
+    release.start()
+    try:
+        conn = db.connect(path)
+    finally:
+        release.join()
+        holder.close()
+
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    conn.close()
