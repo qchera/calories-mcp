@@ -2,6 +2,7 @@
 
 import sqlite3
 import stat
+from pathlib import Path
 
 import pytest
 
@@ -278,3 +279,74 @@ def test_connect_creates_a_private_directory(monkeypatch, tmp_path):
 
     assert path.exists()
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_migrate_after_another_connection_migrated_is_a_no_op(tmp_path, monkeypatch):
+    # Two processes start on a new database: B reads user_version 0, then A migrates fully,
+    # then B migrates. B must re-read the version under the write lock and do nothing.
+    path = tmp_path / "calories.db"
+    conn_a, conn_b = db.connect(path), db.connect(path)
+    read_version = db.schema_version
+    stale = []
+
+    def schema_version_with_a_racing_migration(conn):
+        version = read_version(conn)
+        if conn is conn_b and not stale:
+            stale.append(version)
+            db.migrate(conn_a)
+        return version
+
+    monkeypatch.setattr(db, "schema_version", schema_version_with_a_racing_migration)
+
+    assert db.migrate(conn_b) == 1
+
+    assert stale == [0]
+    assert read_version(conn_b) == 1
+    assert table_names(conn_b) == TABLES
+    assert not conn_b.in_transaction
+    conn_a.close()
+    conn_b.close()
+
+
+def test_connect_waits_for_a_locked_database(tmp_path):
+    conn = db.connect(tmp_path / "calories.db")
+
+    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == db.BUSY_TIMEOUT_S * 1000
+
+
+def fake_migrations_dir(monkeypatch, tmp_path, names):
+    package = tmp_path / "package"
+    (package / "migrations" / "__pycache__").mkdir(parents=True)
+    for name in names:
+        (package / "migrations" / name).write_text("SELECT 1;\n")
+    monkeypatch.setattr(db, "files", lambda _package: package)
+
+
+def test_misnamed_migration_file_fails(monkeypatch, tmp_path):
+    fake_migrations_dir(monkeypatch, tmp_path, ["0001_init.sql", "0002_add-index.sql"])
+
+    with pytest.raises(RuntimeError, match="0002_add-index.sql"):
+        db.migrations()
+
+
+def test_non_sql_entries_in_migrations_are_ignored(monkeypatch, tmp_path):
+    fake_migrations_dir(monkeypatch, tmp_path, ["0001_init.sql", "__init__.py", "README.md"])
+
+    assert [v for v, _ in db.migrations()] == [1]
+
+
+def test_connect_when_another_process_creates_the_directory_first(monkeypatch, tmp_path):
+    # Another process creates the directory between our "does it exist?" and our mkdir.
+    path = tmp_path / "data" / "calories.db"
+    path.parent.mkdir(mode=0o755)
+    path.parent.chmod(0o755)
+    exists = Path.exists
+    monkeypatch.setattr(
+        Path, "exists", lambda self, **kw: False if self == path.parent else exists(self, **kw)
+    )
+
+    db.connect(path).close()
+
+    assert path.exists()
+    # Not ours: its mode is left as the other process set it.
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o755
