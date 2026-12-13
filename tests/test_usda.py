@@ -3,6 +3,8 @@ errors, on recorded-shape fixtures (`tests/fixtures/usda/`, trimmed from a live 
 13.12.2026; ids 9000001+ are synthetic) through `httpx2.MockTransport`; no network
 (`conftest.no_network`)."""
 
+import asyncio
+import importlib
 import logging
 import re
 
@@ -305,11 +307,21 @@ def test_request_log_lines_do_not_hold_the_key(caplog):
 
 @pytest.mark.parametrize(
     ("value", "key"),
-    [(USDA_KEY, USDA_KEY), (f" {USDA_KEY} ", USDA_KEY), ("", None), ("   ", None), (None, None)],
-    ids=["key", "padded-key", "empty", "blank", "unset"],
+    [
+        (USDA_KEY, USDA_KEY),
+        (f" {USDA_KEY} ", USDA_KEY),
+        ("", None),
+        ("   ", None),
+        (None, None),
+        ("ключ", None),
+        (f"“{USDA_KEY}”", None),
+        (f"{USDA_KEY}", None),
+    ],
+    ids=["key", "padded-key", "empty", "blank", "unset", "cyrillic", "smart-quotes", "control"],
 )
 def test_client_from_env(monkeypatch, value, key):
-    """A key (trimmed) gives a client sending it; unset or blank gives None: not configured."""
+    """A key (trimmed) gives a client sending it; unset, blank or not printable ASCII (httpx2
+    can't put it in a header) gives None: not configured."""
     if value is None:
         monkeypatch.delenv(usda.KEY_ENV, raising=False)
     else:
@@ -321,6 +333,33 @@ def test_client_from_env(monkeypatch, value, key):
         assert client is None
     else:
         assert client._http.headers["X-Api-Key"] == key
+
+
+@pytest.mark.parametrize("value", ["ключ", f"“{USDA_KEY}”"], ids=["cyrillic", "smart-quotes"])
+def test_unusable_key_at_import_still_serves_tools_and_says_why(conn, monkeypatch, value):
+    """The key is read when `usda` is imported: a key httpx2 can't send must not stop the
+    server from starting; `find_food` says the key is unusable, without showing it."""
+    monkeypatch.setenv(usda.KEY_ENV, value)
+    try:
+        importlib.reload(usda)
+
+        assert usda.CLIENT is None
+        listed = asyncio.run(server.build_server().list_tools())
+        assert "find_food" in {tool.name for tool in listed}
+        install_off(monkeypatch, off_without_results)
+        note = tools.find_food(query="nothing like this")["note"]
+        assert note == f"{tools.NOT_FOUND} {usda.UNUSABLE_KEY}"
+        assert "USDA_FDC_API_KEY is set but not a valid key" in note
+        assert value not in note and USDA_KEY not in note
+    finally:
+        monkeypatch.delenv(usda.KEY_ENV)
+        importlib.reload(usda)
+
+
+def test_no_key_note_is_the_not_configured_one(monkeypatch):
+    monkeypatch.delenv(usda.KEY_ENV, raising=False)
+
+    assert usda.missing_note() == usda.NOT_CONFIGURED
 
 
 # Errors: never the key.

@@ -158,7 +158,7 @@ def find_food(
     found = any(results.values())
     notes.insert(0, FOUND if found else NOT_FOUND)
     if by_name and usda_client is None and not found:
-        notes.append(usda.NOT_CONFIGURED)
+        notes.append(usda.NO_CLIENT_NOTE)
     return {"foods": [], **results, "note": " ".join(notes)}
 
 

@@ -6,8 +6,9 @@ with `save_food(..., source="usda", source_ref=fdc_id)`.
 
 - Search only: `GET /fdc/v1/foods/search` with `dataType` Foundation, SR Legacy and Survey
   (FNDDS) — values per 100 g. Branded foods are left to Open Food Facts; no barcode lookup.
-- The api.data.gov key comes from `USDA_FDC_API_KEY` (D11); without it `CLIENT` is None (not
-  configured) and `find_food` skips USDA. The key goes in the `X-Api-Key` header, never in the
+- The api.data.gov key comes from `USDA_FDC_API_KEY` (D11); without it, or with one that is
+  not printable ASCII, `CLIENT` is None (not configured) and `find_food` skips USDA, its note
+  saying which (`NO_CLIENT_NOTE`). The key goes in the `X-Api-Key` header, never in the
   URL: httpx2 logs every request URL at INFO to stderr, and an error must never show the key.
 - api.data.gov allows 1,000 requests an hour per key; `external.RateLimiter` keeps us under
   it in-process (over the limit is a `CaloriesError` at once). 429 and 403 are reported too.
@@ -45,6 +46,10 @@ NUTRIENTS = {
     "carbs": ("G", (1005,)),
 }
 NOT_CONFIGURED = f"USDA isn't configured (no {KEY_ENV}), so it was not searched."
+UNUSABLE_KEY = (
+    f"{KEY_ENV} is set but not a valid key (non-ASCII or control characters), so USDA was "
+    "not searched."
+)
 
 
 def _nutrients(food: dict[str, Any]) -> dict[int, dict[str, Any]]:
@@ -139,13 +144,30 @@ def _json(response: httpx2.Response) -> dict[str, Any] | None:
     return json_object(response, SERVICE)
 
 
+def _env_key() -> str:
+    return os.environ.get(KEY_ENV, "").strip()
+
+
 def client_from_env() -> UsdaClient | None:
-    """A client with the key from `USDA_FDC_API_KEY`; None (not configured) when it is unset
-    or blank."""
-    api_key = os.environ.get(KEY_ENV, "").strip()
-    return UsdaClient(api_key) if api_key else None
+    """A client with the key from `USDA_FDC_API_KEY`; None (not configured) when it is unset,
+    blank or unusable: not printable ASCII (a smart quote, Cyrillic), which httpx2 can't put in
+    a header, or anything else that stops the client being built. Runs at import, so a bad key
+    must not stop the server from starting; nothing here logs or shows the key."""
+    api_key = _env_key()
+    if not (api_key.isascii() and api_key.isprintable()):
+        return None
+    try:
+        return UsdaClient(api_key) if api_key else None
+    except ValueError:  # Incl. UnicodeEncodeError; its text may quote the key: never shown.
+        return None
 
 
-# The process-wide client (None: not configured): one rate limiter for every tool call. Tests
-# replace it.
+def missing_note() -> str:
+    """Why there is no client, for `find_food`'s note: no key, or a key that can't be used."""
+    return UNUSABLE_KEY if _env_key() else NOT_CONFIGURED
+
+
+# The process-wide client (None: not configured) — one rate limiter for every tool call — and
+# the note saying why there is none. Tests replace both.
 CLIENT = client_from_env()
+NO_CLIENT_NOTE = missing_note()

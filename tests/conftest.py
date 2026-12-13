@@ -66,7 +66,8 @@ def failing_off_client(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def usda_not_configured(monkeypatch):
-    """No process-wide USDA client (not configured), whatever key the owner's environment
+    """No process-wide USDA client (not configured, with that note), whatever key the owner's environment
     held at import; USDA tests install their own stub with a fake key (`install_usda`,
     tests/helpers.py)."""
     monkeypatch.setattr(usda, "CLIENT", None)
+    monkeypatch.setattr(usda, "NO_CLIENT_NOTE", usda.NOT_CONFIGURED)
