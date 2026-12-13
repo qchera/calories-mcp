@@ -1,0 +1,20 @@
+{
+  "code": "4820237692566",
+  "status": 1,
+  "status_verbose": "product found",
+  "product": {
+    "code": "4820237692566",
+    "product_name": "Granola лісові ягоди",
+    "brands": "AXA",
+    "serving_quantity": 100,
+    "serving_quantity_unit": "g",
+    "nutriments": {
+      "energy-kcal_100g": 424,
+      "energy-kj_100g": 1811.5,
+      "proteins_100g": 7.9,
+      "fat_100g": 11,
+      "carbohydrates_100g": 71,
+      "sugars_100g": 24
+    }
+  }
+}

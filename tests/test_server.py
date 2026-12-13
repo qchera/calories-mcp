@@ -66,7 +66,7 @@ def test_server_name():
 
 
 TOOL_ANNOTATIONS = {
-    "find_food": server.READ_ONLY,
+    "find_food": server.READ_ONLY_OPEN_WORLD,
     "save_food": server.WRITES_LOCAL_DB,
     "update_food": server.EDITS_LOCAL_DB,
     "find_recipe": server.READ_ONLY,

@@ -1,0 +1,74 @@
+# Журнал задачі A5 — Open Food Facts у `find_food`
+
+- PR: TBD
+- Гілка: `feat/a5-open-food-facts`
+
+## Очікуваний результат
+
+- `find_food` спершу шукає в бібліотеці (як було); лише якщо там нічого немає — Open Food Facts: штрихкод → читання продукту, назва → пошук (до 10).
+- Кандидати з OFF — в окремому списку `off_results`, без `id`, у базу не пишуться; у кожного назва, бренд, штрихкод, КБЖВ на 100 г (немає — `null`, не 0), `serving_g` (лише грами), `source: "off"`, `source_ref` = штрихкод. Модель зберігає вибраний через `save_food(..., source="off", source_ref=код)`.
+- Значення OFF поза межами вводу (наприклад 4240 ккал на 100 г) → `null` цього нутрієнта, продукт лишається.
+- Ліміти в процесі: 11-й пошук за хвилину → `CaloriesError` одразу, без очікування; після вікна — знову можна. Так само 15 читань продукту.
+- Тайм-аут 10 с, мережеві помилки, 5xx (503) → `CaloriesError` «Open Food Facts is unavailable (…); try later or enter values from the label», що доходить до моделі через `mcp.Client`.
+- User-Agent — рівно `calories-mcp/0.1.0`. Тести не ходять у мережу. Один живий запит за штрихкодом Axa повертає КБЖВ.
+
+## Що зроблено
+
+- `src/calories_mcp/off.py`: `OffClient` (`httpx2.Client`, `base_url` `https://world.openfoodfacts.org`, тайм-аут 10 с, User-Agent), `product()` (`/api/v2/product/{code}`), `search()` (`/cgi/search.pl`), `product_out()` (перетворення й межі), `RateLimiter` (deque часів, `threading.Lock`, годинник підставляється), `client()` — один клієнт на процес.
+- `tools.find_food`: бібліотека → якщо порожньо, OFF; відповідь `{foods: [], off_results, note}`. `server.py`: анотація `READ_ONLY_OPEN_WORLD`, новий опис `find_food`, оновлені `INSTRUCTIONS`.
+- `pyproject.toml`: `httpx2>=2.18,<3` як пряма залежність (D10), `uv.lock` оновлено.
+- Тести: `tests/test_off.py` (40), фікстури `tests/fixtures/off/` (форма з живих відповідей 13.12.2026, обрізана до потрібних полів; два штрихкоди AXA справжні, решта — синтетичні `40000000000xx`); `conftest.py` — autouse-заборона вихідних IP-з'єднань і DNS (`no_network`) і OFF-клієнт за замовчуванням, що валить тест на будь-якому запиті (`off_client`).
+- Рішення в межах специфікації:
+  - Форма: окремий список `off_results`, а не змішування з `foods` — бібліотечні результати не змінились, а відсутність `id` і `note` показують моделі, що це не збережено.
+  - Значення поза межами → `null` нутрієнта (продукт лишається): модель бачить решту значень і просить етикетку для відсутнього.
+  - Пошук — легасі `cgi/search.pl`: у API v2 повнотекстового пошуку немає (документація OFF через Context7), а Search-a-licious (`search.openfoodfacts.org/search`) на живий запит 13.12.2026 відповів HTTP 500.
+  - Без повтору після 503 (простіше; 503 — глобальний ліміт OFF, повтор з'їдав би наш ліміт).
+  - Помилка OFF — `CaloriesError`: бібліотечних результатів вона не ховає, бо OFF викликається лише коли їх немає.
+  - Штрихкод не з самих цифр → порожній список без запиту (щоб у шлях URL не потрапляло довільне введення).
+
+## Документація
+
+- Context7 `/pydantic/httpx2` (`MockTransport`, `Client`, винятки) — назви звірено з установленим `httpx2` 2.18.1 у `.venv` (`Client(base_url, headers, timeout, transport)`, `MockTransport`, `TimeoutException` ⊂ `TransportError` ⊂ `HTTPError`).
+- Context7 `/websites/openfoodfacts_github_io_openfoodfacts-server_api` (v2 product, ліміти 15/10 на хвилину, 503 від глобальних лімітів, повнотекстовий пошук не у v2) і `/websites/openfoodfacts_github_io` (Search-a-licious `GET /search`, `cgi/search.pl`).
+- Живі запити 13.12.2026 (по одному на ендпоінт, User-Agent `calories-mcp/0.1.0`): `search.pl` «axa granola» → 200, 40 результатів; `api/v2/product/4820237692566` → 200, `status: 1`; Search-a-licious → 500.
+
+## Жива перевірка (вручну, не в тестах)
+
+Скрипт поза репозиторієм, бере справжній `OffClient`:
+
+```python
+import json
+import sys
+
+from calories_mcp import off
+
+barcode = sys.argv[1] if len(sys.argv) > 1 else "4820237692566"
+print(json.dumps(off.OffClient().product(barcode), ensure_ascii=False, indent=2))
+```
+
+Запуск: `uv run --project <шлях до репозиторію> python off_live.py [штрихкод]`.
+
+## Перевірка
+
+| Очікувано | Фактично | Збіг |
+| --- | --- | --- |
+| Збіг у бібліотеці → OFF не викликається | `test_library_hit_does_not_call_off` (за назвою і штрихкодом, 0 запитів до заглушки) | так |
+| Промах + штрихкод → продукт OFF, перетворений, у базу не записаний | `test_library_miss_by_barcode_returns_the_off_product_unsaved` (шлях `/api/v2/product/4820237692566`, 0 рядків у `foods`), `test_off_result_saves_through_save_food` | так |
+| Промах + назва → пошук, до 10 | `test_library_miss_by_name_searches_off` (`/cgi/search.pl`, `search_terms`, `page_size=10`) | так |
+| Немає нутрієнта → `null` | `test_missing_nutrient_is_null_not_zero`, `test_product_without_nutriments_maps_to_nulls` | так |
+| 4240 ккал / 120 г жиру → `null`; порція в мл → `null` | `test_out_of_range_values_are_null`, `test_kcal_mapping` (10 випадків: рядок, bool, inf, NaN, −1, 1000,1, межі 0 і 1000) | так |
+| Немає продукту → порожній список | `test_product_not_found_is_an_empty_list` (`status: 0`), `test_product_http_404_is_an_empty_list`, `test_non_digit_barcode_does_not_call_off` | так |
+| 503 / тайм-аут → `CaloriesError` до моделі через `mcp.Client` | `test_503_reaches_the_model_through_the_server`, `test_timeout_reaches_the_model_through_the_server`; клієнт: `test_server_error_is_unavailable` (500/502/503), `test_network_errors_are_unavailable`, `test_unreadable_answer_is_unavailable`, `test_client_error_status_is_reported` (429) | так |
+| 11-й пошук за хвилину → відмова; після вікна — дозволено | `test_11th_search_in_a_minute_is_refused_then_allowed_after_the_window` («try again in 50 s», відмова до OFF не дійшла), `test_16th_product_read_in_a_minute_is_refused`, `test_rate_limiter_window_slides`, `test_rate_limit_reaches_the_model_through_the_server` | так |
+| User-Agent рівно `calories-mcp/0.1.0` | `test_user_agent_is_generic` (заголовок запиту) | так |
+| Тести без мережі | `test_tests_cannot_reach_the_network`, `test_a_real_off_client_cannot_reach_the_network`, `test_default_off_client_fails_on_any_request` | так |
+| Анотація `find_food` — лише читання, `open_world` | `test_server_registers_every_tool_with_its_annotations` (`READ_ONLY_OPEN_WORLD`) | так |
+| `uv run pytest -q` | 300 passed (було 260) | так |
+| `ruff check .`, `ruff format --check .` | чисто | так |
+| stdio `tools/list` | 11 інструментів, `find_food` з `openWorldHint: true` | так |
+| Живий запит за штрихкодом Axa | 4820237692566 → «Granola лісові ягоди», AXA: 424 ккал, білки 7,9, жири 11, вуглеводи 71 на 100 г, `serving_g` 100 | так |
+
+## Рев'ю
+
+| # | Раунд | Зауваження | Тест | Статус |
+| --- | --- | --- | --- | --- |

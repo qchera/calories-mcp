@@ -1,0 +1,46 @@
+{
+  "count": 3,
+  "page": 1,
+  "page_count": 3,
+  "page_size": 10,
+  "skip": 0,
+  "products": [
+    {
+      "code": "7310130013263",
+      "product_name": "Granola",
+      "brands": "AXA",
+      "serving_quantity": 50,
+      "nutriments": {
+        "energy-kcal_100g": 437,
+        "proteins_100g": 17,
+        "fat_100g": 20,
+        "carbohydrates_100g": 47
+      }
+    },
+    {
+      "code": "4000000000002",
+      "product_name": "Granola test missing fat",
+      "brands": "Test",
+      "serving_quantity": "40",
+      "serving_quantity_unit": "g",
+      "nutriments": {
+        "energy-kcal_100g": 410,
+        "proteins_100g": 9.04,
+        "carbohydrates_100g": 64
+      }
+    },
+    {
+      "code": "4000000000003",
+      "product_name": "Granola test bogus kcal",
+      "brands": "Test",
+      "serving_quantity": 250,
+      "serving_quantity_unit": "ml",
+      "nutriments": {
+        "energy-kcal_100g": 4240,
+        "proteins_100g": "8",
+        "fat_100g": 120,
+        "carbohydrates_100g": 70
+      }
+    }
+  ]
+}
