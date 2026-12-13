@@ -95,7 +95,8 @@ TOOLS = (
         EDITS_LOCAL_DB,
         (
             "Correct a diary entry: new grams (its nutrients scale proportionally) and/or move it "
-            "to another date. Returns the entry and that day's totals."
+            "to another date, keeping its time of day; moved to today, a time later than now "
+            "becomes now. Returns the entry and that day's totals."
         ),
     ),
     (
@@ -109,7 +110,8 @@ TOOLS = (
         (
             "A day's diary (default today, Kyiv): entries with time, name, grams, kcal/protein/fat/"
             "carbs, and totals. totals.incomplete counts entries with some nutrient unknown "
-            "(their unknown values are left out of the sums)."
+            "(their unknown values are left out of the sums; a nutrient unknown on every entry "
+            "has a null total, not 0)."
         ),
     ),
     (
@@ -117,7 +119,9 @@ TOOLS = (
         READ_ONLY,
         (
             "Totals for each of the 7 days ending at end_date (default today, Kyiv) and averages "
-            "over the days that have entries."
+            "over the days that have entries; a nutrient's average is over the days where its "
+            "total is known (null if none), and average.days_incomplete counts days with some "
+            "nutrient unknown."
         ),
     ),
 )

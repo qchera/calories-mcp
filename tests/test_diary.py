@@ -275,8 +275,53 @@ def test_get_week_without_entries_has_no_averages(conn):
 
     assert week["average"] == {
         "days_with_entries": 0,
+        "days_incomplete": 0,
         "kcal": None,
         "protein": None,
         "fat": None,
         "carbs": None,
     }
+
+
+def test_a_nutrient_unknown_on_every_entry_has_no_total_and_no_average(conn, granola):
+    """Code review: protein unknown on all of a day's entries was shown as 0 eaten."""
+    bread = library.save_food(
+        conn, name="Хліб", kcal=250.0, protein=None, fat=None, carbs=48.0, source="estimate"
+    )["id"]
+    log(conn, {"food_id": bread, "grams": 100})  # 13.12: protein and fat unknown.
+    log(conn, {"food_id": granola, "grams": 100}, day=date(2026, 12, 12))  # 12.12: all known.
+
+    totals = diary.get_day(conn, TODAY)["totals"]
+    week = diary.get_week(conn, TODAY)
+
+    assert totals == {"kcal": 250.0, "protein": None, "fat": None, "carbs": 48.0, "incomplete": 1}
+    assert week["days"][-1]["protein"] is None
+    assert week["average"] == {
+        "days_with_entries": 2,
+        "days_incomplete": 1,
+        "kcal": pytest.approx((250 + 437) / 2, abs=0.05),
+        "protein": 9.5,  # Over 12.12 only: 13.12 has no known protein.
+        "fat": 18.0,
+        "carbs": pytest.approx((48 + 58) / 2),
+    }
+
+
+def test_moving_an_entry_to_today_never_puts_it_in_the_future(conn, granola):
+    """Code review: yesterday's 21:00 dinner moved to today at 10:00 kept 21:00."""
+    evening = datetime(2026, 12, 12, 19, 0, tzinfo=UTC)  # 21:00 on 12.12 in Kyiv.
+    entry = log(conn, {"food_id": granola, "grams": 100}, now=evening)["logged"][0]
+
+    moved = diary.edit_entry(conn, entry["id"], day=TODAY, now=NOW)["entry"]
+
+    assert (moved["date"], moved["time"]) == ("2026-12-13", "10:00")
+    row = conn.execute("SELECT eaten_at FROM entries").fetchone()
+    assert row[0] == "2026-12-13T10:00:00+02:00"
+
+
+def test_moving_an_earlier_entry_to_today_keeps_its_time(conn, granola):
+    morning = datetime(2026, 12, 12, 6, 0, tzinfo=UTC)  # 08:00 on 12.12 in Kyiv.
+    entry = log(conn, {"food_id": granola, "grams": 100}, now=morning)["logged"][0]
+
+    moved = diary.edit_entry(conn, entry["id"], day=TODAY, now=NOW)["entry"]
+
+    assert (moved["date"], moved["time"]) == ("2026-12-13", "08:00")

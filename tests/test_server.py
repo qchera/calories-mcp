@@ -234,8 +234,9 @@ def test_edit_delete_and_week_end_to_end():
     assert payload(edited)["day"]["totals"]["incomplete"] == 1
     assert payload(week)["average"] == {
         "days_with_entries": 1,
+        "days_incomplete": 1,
         "kcal": 90,
-        "protein": 0,
+        "protein": None,  # Unknown on the only entry: no average, not 0.
         "fat": 3,
         "carbs": 9,
     }

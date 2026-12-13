@@ -48,12 +48,13 @@ def _check_not_future(day: date, now: datetime) -> None:
 
 def _stamp(day: date | None, now: datetime, at: time | None = None) -> tuple[str, str]:
     """`(eaten_on, eaten_at)`: `now` for today; another day gets time `at` or now's Kyiv
-    time of day."""
+    time of day. A time `at` later than `now` today is clamped to `now`, so an entry is never
+    in the future."""
     if day is None or (day == today(now) and at is None):
         return diary_stamp(now)
     _check_not_future(day, now)
     at = at or now.astimezone(KYIV).time().replace(microsecond=0)
-    return diary_stamp(datetime.combine(day, at, tzinfo=KYIV))
+    return diary_stamp(min(datetime.combine(day, at, tzinfo=KYIV), now))
 
 
 def _entry_out(row: sqlite3.Row) -> dict[str, Any]:
@@ -128,8 +129,8 @@ def edit_entry(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Change an entry's grams (its snapshot is rescaled proportionally, the food is not
-    re-read) and/or move it to `day` (keeping its time of day). Returns the entry and its
-    day's totals."""
+    re-read) and/or move it to `day` (keeping its time of day; moved to today, a time later
+    than now becomes now). Returns the entry and its day's totals."""
     if grams is None and day is None:
         raise CaloriesError("Nothing to change: give grams or date")
     if grams is not None and grams <= 0:
@@ -163,16 +164,29 @@ def delete_entry(conn: sqlite3.Connection, entry_id: int) -> dict[str, Any]:
     return {"deleted": entry, "day": get_day(conn, date.fromisoformat(entry["date"]))}
 
 
+def _sum_known(values: Sequence[float | None]) -> float | None:
+    """The sum of the known values; `None` when there are values but none is known (an
+    empty day sums to 0)."""
+    known = [value for value in values if value is not None]
+    return round1(sum(known)) if known or not values else None
+
+
 def _totals(rows: Sequence[sqlite3.Row]) -> dict[str, Any]:
-    """Sums of the known values; `incomplete` counts entries with any nutrient unknown.
+    """Sums of the known values (`None` for a nutrient unknown on every entry); `incomplete`
+    counts entries with any nutrient unknown.
 
     Each entry is rounded as it is shown before summing, so a total equals the sum of the
     shown items exactly (instead of differing by up to 0.05 per item).
     """
     return {
-        **{field: round1(sum(round1(row[field]) or 0 for row in rows)) for field in MACROS},
+        **{field: _sum_known([round1(row[field]) for row in rows]) for field in MACROS},
         "incomplete": sum(any(row[field] is None for field in MACROS) for row in rows),
     }
+
+
+def _average(values: Sequence[float | None]) -> float | None:
+    known = [value for value in values if value is not None]
+    return round1(sum(known) / len(known)) if known else None
 
 
 def _day_rows(conn: sqlite3.Connection, first: date, last: date) -> list[sqlite3.Row]:
@@ -193,7 +207,11 @@ def get_day(conn: sqlite3.Connection, day: date) -> dict[str, Any]:
 
 
 def get_week(conn: sqlite3.Connection, end: date) -> dict[str, Any]:
-    """Totals of each of the 7 days ending at `end`, and averages over the days with entries."""
+    """Totals of each of the 7 days ending at `end`, and averages over the days with entries.
+
+    A nutrient's average is over the days where its total is known (`None` if on none);
+    `days_incomplete` counts the days with some nutrient unknown on an entry.
+    """
     first = end - timedelta(days=WEEK_DAYS - 1)
     rows = _day_rows(conn, first, end)
     days = []
@@ -202,13 +220,13 @@ def get_week(conn: sqlite3.Connection, end: date) -> dict[str, Any]:
         day_rows = [row for row in rows if row["eaten_on"] == day]
         days.append({"date": day, "entries": len(day_rows), **_totals(day_rows)})
     logged = [day for day in days if day["entries"]]
-    average = {
-        field: round1(sum(day[field] for day in logged) / len(logged)) if logged else None
-        for field in MACROS
-    }
     return {
         "start": first.isoformat(),
         "end": end.isoformat(),
         "days": days,
-        "average": {"days_with_entries": len(logged), **average},
+        "average": {
+            "days_with_entries": len(logged),
+            "days_incomplete": sum(day["incomplete"] > 0 for day in logged),
+            **{field: _average([day[field] for day in logged]) for field in MACROS},
+        },
     }
