@@ -69,6 +69,9 @@ TOOL_ANNOTATIONS = {
     "find_food": server.READ_ONLY,
     "save_food": server.WRITES_LOCAL_DB,
     "update_food": server.EDITS_LOCAL_DB,
+    "find_recipe": server.READ_ONLY,
+    "save_recipe": server.WRITES_LOCAL_DB,
+    "update_recipe": server.EDITS_LOCAL_DB,
     "log": server.WRITES_LOCAL_DB,
     "edit_entry": server.EDITS_LOCAL_DB,
     "delete_entry": server.DELETES_LOCAL_DB,
@@ -88,15 +91,16 @@ def test_read_tools_are_read_only_and_only_delete_is_destructive():
     """Edits are not destructive (owner decision D9): no confirmation prompt per correction."""
     by_name = {tool.name: tool.annotations for tool in list_tools(server.build_server())}
 
-    for name in ("find_food", "get_day", "get_week"):
+    read_only = {"find_food", "find_recipe", "get_day", "get_week"}
+    for name in read_only:
         assert by_name[name].read_only_hint is True
-    for name in set(by_name) - {"find_food", "get_day", "get_week"}:
+    for name in set(by_name) - read_only:
         assert by_name[name].read_only_hint is False
     assert by_name["delete_entry"].destructive_hint is True
     assert by_name["delete_entry"].idempotent_hint is True
     for name in set(by_name) - {"delete_entry"}:
         assert by_name[name].destructive_hint is False
-    for name in ("update_food", "edit_entry"):
+    for name in ("update_food", "update_recipe", "edit_entry"):
         assert by_name[name].idempotent_hint is True
 
 
@@ -265,3 +269,90 @@ def test_invalid_arguments_are_a_tool_error():
 
     assert result.is_error
     assert "exactly one of grams or servings" in result_text(result)
+
+
+def save_food_args(name: str, kcal: float, protein: float, fat: float, carbs: float) -> dict:
+    return {
+        "name": name,
+        "kcal": kcal,
+        "protein": protein,
+        "fat": fat,
+        "carbs": carbs,
+        "source": "label",
+    }
+
+
+def test_recipe_save_find_log_update_end_to_end():
+    mcp = server.build_server()
+    capellini, mince = (
+        payload(call(mcp, "save_food", save_food_args(*food)))["id"]
+        for food in (("Капеліні Barilla", 359, 12.5, 2, 71), ("Курячий фарш", 143, 17.4, 8.1, 0))
+    )
+    recipe = payload(
+        call(
+            mcp,
+            "save_recipe",
+            {
+                "name": "Капеліні з фаршем",
+                "items": [{"food_id": capellini, "grams": 500}, {"food_id": mince, "grams": 400}],
+                "portions": 2,
+            },
+        )
+    )
+
+    found, logged, updated, by_grams, edited = call_many(
+        mcp,
+        [
+            ("find_recipe", {"query": "капеліні"}),
+            ("log", {"items": [{"recipe_id": recipe["id"], "portions": 0.5}]}),
+            ("update_recipe", {"recipe_id": recipe["id"], "cooked_weight_g": 1350}),
+            ("log", {"items": [{"recipe_id": recipe["id"], "grams": 300}]}),
+            ("edit_entry", {"entry_id": 1, "portions": 1}),
+        ],
+    )
+
+    assert recipe["totals"]["kcal"] == 2367
+    assert [r["id"] for r in payload(found)["recipes"]] == [recipe["id"]]
+    entry = payload(logged)["logged"][0]
+    assert (entry["name"], entry["portions"], entry["kcal"]) == ("Капеліні з фаршем", 0.5, 591.8)
+    assert payload(updated)["cooked_weight_g"] == 1350
+    assert payload(by_grams)["logged"][0]["kcal"] == 526
+    assert payload(edited)["entry"]["kcal"] == 1183.5
+    assert payload(edited)["day"]["totals"]["kcal"] == 1183.5 + 526
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "message"),
+    [
+        (
+            "save_recipe",
+            {"name": "Борщ", "items": [{"food_id": 99, "grams": 1}], "portions": 1},
+            "No food with id 99",
+        ),
+        ("save_recipe", {"name": "Борщ", "items": [{"food_id": 1, "grams": 1}]}, "Give portions"),
+        ("update_recipe", {"recipe_id": 5, "portions": 2}, "No recipe with id 5"),
+        ("log", {"items": [{"recipe_id": 5, "portions": 1}]}, "No recipe with id 5"),
+        ("log", {"items": [{"recipe_id": 5, "servings": 1}]}, "servings are for a food"),
+        ("log", {"items": [{"food_id": 1, "recipe_id": 5, "grams": 1}]}, "exactly one of food_id"),
+    ],
+)
+def test_recipe_errors_reach_the_model(name, arguments, message):
+    mcp = server.build_server()
+    payload(call(mcp, "save_food", save_food_args("Капеліні", 359, 12.5, 2, 71)))
+
+    result = call(mcp, name, arguments)
+
+    assert result.is_error
+    assert message in result_text(result)
+
+
+def test_duplicate_recipe_name_reaches_the_model():
+    mcp = server.build_server()
+    food = payload(call(mcp, "save_food", save_food_args("Буряк", 43, 1.6, 0.2, 9.6)))["id"]
+    arguments = {"items": [{"food_id": food, "grams": 300}], "portions": 4}
+    first = payload(call(mcp, "save_recipe", {"name": "Борщ", **arguments}))
+
+    result = call(mcp, "save_recipe", {"name": "борщ", **arguments})
+
+    assert result.is_error
+    assert f'Recipe {first["id"]} "Борщ" already has this name' in result_text(result)

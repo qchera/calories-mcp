@@ -1,0 +1,39 @@
+# Журнал задачі A4 — рецепти
+
+- PR: TBD
+- Гілка: `feat/a4-recipes`
+
+## Очікуваний результат
+
+- `save_recipe` / `update_recipe` / `find_recipe`; `log` приймає рецепт порціями або грамами готової страви; `edit_entry` — нові порції для запису порціями.
+- «½ капеліні з фаршем» (500 г капеліні 359/12,5/2/71 + 400 г фаршу 143/17,4/8,1/0, 2 порції) → запис = КБЖВ каструлі / 4, без мережі; 300 г тієї ж страви при `cooked_weight_g` = 1350 → КБЖВ каструлі × 300 / 1350.
+- Нутрієнт, невідомий в одному інгредієнті, — `null` у рецепті й у записі, `incomplete` у `get_day` його рахує.
+- Помилки: немає ні `portions`, ні `cooked_weight_g`; невідомий продукт (нічого не записано); продукт двічі; зайнята назва («Борщ» / «борщ»); порції для рецепта лише з вагою; `servings` для рецепта; і `food_id`, і `recipe_id`; порції для запису в грамах.
+- `update_recipe` не змінює знімки минулих записів; `items` замінює список повністю.
+
+## Що зроблено
+
+- `src/calories_mcp/recipes.py`: `RecipeItem`, `save_recipe`, `update_recipe`, `find_recipe`, `get_recipe`, `recipe_totals`. КБЖВ рецепта не зберігається, а рахується з продуктів під час читання.
+- `diary.py`: `LogItem` з `recipe_id` і `portions`; `edit_entry(portions=…)`. `tools.py` / `server.py`: 3 нові інструменти (усього 11), оновлені описи `log`, `edit_entry`, `get_day` і `INSTRUCTIONS`.
+- Спільне з `library.py`: `words_condition()` (пошук за словами — тепер і для `find_food`, і для `find_recipe`) і `scale()` (переїхав із `diary.py`).
+- Міграції не додано: `0001_init.sql` уже має `recipes`, `recipe_items` і `entries.portions` з потрібними `CHECK`.
+- Рішення в межах специфікації: повтор продукту в `items` — помилка (не сума); `per_portion` / `per_100g` — `null`, якщо в рецепта немає `portions` / `cooked_weight_g`; `update_recipe` не вміє прибрати `portions` чи `cooked_weight_g` (`null` = «не міняти»), тож хоча б одне лишається завжди.
+
+## Перевірка
+
+| Очікувано | Фактично | Збіг |
+| --- | --- | --- |
+| ½ порції «Капеліні з фаршем» = каструля / 4 без мережі | `tests/test_recipes.py::test_half_capellini_with_mince_is_computed_from_the_recipe` (сокети заборонено): у базі 591,75 ккал, 33,025 / 10,6 / 88,75; на виході 591,8 / 33,0 / 10,6 / 88,8 | так |
+| 300 г при 1350 г = каструля × 300 / 1350 | `test_grams_of_the_cooked_dish_scale_by_cooked_weight`: 526,0 ккал | так |
+| Невідомий жир в інгредієнті → `null` у рецепті, записі, `incomplete` = 1 | `test_unknown_nutrient_in_an_ingredient_is_unknown_for_the_dish` | так |
+| Помилки перевірки (8 випадків зі специфікації) | тести `test_recipe_needs_portions_or_cooked_weight`, `test_unknown_food_writes_nothing`, `test_same_food_twice_is_an_error`, `test_taken_name_folds_case_and_cyrillic`, `test_portions_on_a_weight_only_recipe_is_an_error`, `test_log_item_validation`, `test_edit_grams_on_a_portions_entry_and_portions_on_a_grams_entry_are_errors` | так |
+| `update_recipe` не міняє минулі записи; `items` замінює список | `test_update_cooked_weight_keeps_past_entries`, `test_update_items_replaces_the_ingredient_list` | так |
+| Через `mcp.Client`: нові інструменти з правильними анотаціями, `CaloriesError` доходить до моделі | `tests/test_server.py`: `test_server_registers_every_tool_with_its_annotations`, `test_recipe_save_find_log_update_end_to_end`, `test_recipe_errors_reach_the_model`, `test_duplicate_recipe_name_reaches_the_model` | так |
+| `uv run pytest -q` | 180 passed (було 139) | так |
+| `ruff check .`, `ruff format --check .` | чисто | так |
+| stdio `tools/list` | 11 інструментів: find_food, save_food, update_food, find_recipe, save_recipe, update_recipe, log, edit_entry, delete_entry, get_day, get_week | так |
+
+## Рев'ю
+
+| # | Раунд | Зауваження | Тест | Статус |
+| --- | --- | --- | --- | --- |

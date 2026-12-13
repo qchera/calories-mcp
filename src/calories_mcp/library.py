@@ -29,6 +29,19 @@ def round1(value: float | None) -> float | None:
     return None if value is None else round(value, 1)
 
 
+def scale(per_100g: float | None, grams: float) -> float | None:
+    """The amount of a nutrient in `grams` of a food with `per_100g`; unknown stays unknown."""
+    return None if per_100g is None else per_100g * grams / 100
+
+
+def words_condition(column: str, key: str) -> tuple[str, dict[str, str]]:
+    """SQL true when every word of `key` (a `normalize_key()` key) is a substring of the
+    SQL expression `column`, and its named parameters (`:w0`, `:w1`, ...)."""
+    words = key.split(" ")
+    sql = " AND ".join(f"instr({column}, :w{i}) > 0" for i in range(len(words)))
+    return sql, {f"w{i}": word for i, word in enumerate(words)}
+
+
 def _food_key(text: str | None) -> str | None:
     """`normalize_key()` for SQL: NULL or blank text gives NULL instead of an error."""
     if text is None or not text.strip():
@@ -214,7 +227,7 @@ def find_food(
         raise CaloriesError("Give a query (food name) or a barcode")
     key = normalize_key(query)
     _register_food_key(conn)
-    words = key.split(" ")
+    condition, params = words_condition("h.text", key)
     rows = conn.execute(
         f"""
         WITH haystack AS (
@@ -228,10 +241,10 @@ def find_food(
             FROM foods f
         )
         SELECT f.* FROM foods f JOIN haystack h ON h.id = f.id
-        WHERE {" AND ".join(f"instr(h.text, :w{i}) > 0" for i in range(len(words)))}
+        WHERE {condition}
         ORDER BY h.exact DESC, f.verified DESC, f.name, f.id
         LIMIT {FIND_LIMIT}
         """,
-        {"key": key, **{f"w{i}": word for i, word in enumerate(words)}},
+        {"key": key, **params},
     ).fetchall()
     return [_food_out(conn, row) for row in rows]

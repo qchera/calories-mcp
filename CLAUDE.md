@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Personal calorie tracker as an MCP server: the owner logs what they ate through Claude (mostly from the phone), and the server keeps a personal food library and diary in SQLite and reports macros (kcal, protein, fat, carbs) per item and per day/week. Part of the owner's Claude "Health" project, next to `~/PycharmProjects/garmin-mcp` — reuse its approaches (uv, ruff, pytest, MCP SDK, Docker, bearer token, error mapping), never import or mix its code.
 
-Status: A3 food library and diary tools.
+Status: A4 recipes.
 
 ## Commands
 
