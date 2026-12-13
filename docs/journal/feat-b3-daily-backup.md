@@ -46,6 +46,22 @@
 
 Звідки факти: `Connection.backup` — документація CPython 3.12 (Context7, `/python/cpython`, v3.12.16): «Works even if the database is being accessed by other clients»; часовий пояс в `OnCalendar=` — `man systemd.time` і `calendarspec.c` (Context7, `/systemd/systemd`), підтверджено `systemd-analyze calendar` вище.
 
+## Рев'ю
+
+| # | Раунд | Зауваження | Тест | Статус |
+| --- | --- | --- | --- | --- |
+| 1 | 1, `high` | Runbook 10.1 після `git pull` ставив і вмикав таймер, але не перезбирав образ: на сервері з B2 `compose run … --entrypoint calories-mcp-backup` запускав старий `calories-mcp:local` без скрипта — кожен запуск падав би (`executable file not found`). Тепер після `git pull` і до `enable --now`: `… up -d --build`, `… ps`, `… run --rm --no-deps --entrypoint calories-mcp-backup calories-mcp --help` (перевірка, що скрипт в образі; usage `calories-mcp-backup [-h] [--dir DIR] [--keep KEEP]` звірено з `uv run calories-mcp-backup --help`) | `test_the_timer_is_enabled_only_after_the_image_is_rebuilt` (у розділі `### 10.1.` рядок `… up -d --build` між `git pull` і `enable --now …timer`); на старому runbook упав: `no line matching '^… up -d --build\\b'` | виправлено |
+| 2 | 1, `high` | Крок 1 відновлення (10.3) писав у фіксовану `--dir /data/before-restore`: друге відновлення того ж дня замінило б `calories-<сьогодні>.db` (`make_backup` замінює файл дня) — зникла б єдина копія стану до першого відновлення. Тепер `--dir "/data/before-restore-$(date +%Y%m%d-%H%M%S)"` — своя тека на кожен запуск; у runbook дописано, що ротація дивиться лише в теку `--dir` (`rotate(directory, …)` у `backup.py`), тож ці теки не видаляються самі й лежать, поки власник не прибере | `test_each_restore_snapshots_into_its_own_directory` (у розділі `### 10.3.` аргумент `--dir` команди з `--entrypoint calories-mcp-backup` починається з `/data/before-restore-` і містить `$(date +%Y%m%d-%H%M%S)`); на старому runbook упав: `'/data/before-restore'.startswith('/data/before-restore-')` → False | виправлено |
+
+Перевірки виправлень (Mac, 13.12.2026):
+
+| Перевірка | Очікувано | Фактично | Збіг |
+| --- | --- | --- | --- |
+| Аргументи команди кроку 1 у `zsh -c` і `bash -c` (`printf "[%s]\n" …`) | `--dir` і один шлях | `[--dir]` `[/data/before-restore-20261213-230739]` в обох | так |
+| Два запуски `uv run calories-mcp-backup --dir "<scratch>/before-restore-$(date +%Y%m%d-%H%M%S)"` з інтервалом 1 с на синтетичній базі | дві окремі теки 700, у кожній свій файл 600 | `before-restore-…230744` і `…230745`, обидві `drwx------`, файли `-rw-------`; scratch-теку видалено | так |
+| `uv run pytest`; `uv run ruff check .`; `uv run ruff format --check .` | усе зелене | 480 passed (було 478: +2 `test_deploy.py`); чисто; чисто | так |
+| На сервері: `--help` в образі після `up -d --build` | usage | **не перевірено** (на сервері не запускалось) | — |
+
 ## Не перевірено
 
 - Таймер і сервіс на самому VPS (ставить власник, runbook 10.1): `list-timers`, перший запуск, `journalctl`, права копії від 10002 на хості. На Mac Docker Desktop показує власником bind-файлів користувача Mac, тож власника 10002 на хості тут не видно.

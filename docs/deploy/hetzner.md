@@ -281,12 +281,17 @@ sudo docker builder prune -f --filter until=168h    # build cache, старши�
 
 ```bash
 cd /opt/calories-mcp && git pull --ff-only
+… up -d --build                                     # новий образ зі скриптом calories-mcp-backup; сервер перестворюється (кілька секунд)
+… ps                                                # calories-mcp: (healthy)
+… run --rm --no-deps --entrypoint calories-mcp-backup calories-mcp --help   # usage: calories-mcp-backup [-h] [--dir DIR] [--keep KEEP]
 command -v docker                                   # /usr/bin/docker — шлях з ExecStart
 sudo install -m 644 deploy/systemd/calories-mcp-backup.service deploy/systemd/calories-mcp-backup.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now calories-mcp-backup.timer
 systemctl list-timers calories-mcp-backup.timer     # NEXT — найближчі 03:30–03:40 за Києвом
 ```
+
+`up -d --build` тут обов'язковий: сервер, розгорнутий до B3, працює зі старим образом `calories-mcp:local`, у якому скрипта ще немає, а таймер запускає саме цей образ — без перезбирання кожен запуск падав би з `executable file not found`. `--help` перевіряє, що скрипт в образі є, ще до таймера; якщо замість usage — `executable file not found`, образ не перезібрався: повторіть `… up -d --build` і подивіться його вивід.
 
 Перший запуск вручну, не чекаючи ночі (`start` для `oneshot` чекає, поки копія не буде готова):
 
@@ -323,12 +328,14 @@ ls -la ~/Backups/calories-mcp                   # calories-YYYY-MM-DD.db, пра
 
 ### 10.3. Відновлення з копії
 
-1. Спершу збережіть поточний стан окремо (працює, поки сервер іде; тека `before-restore` ротацією не чіпається):
+1. Спершу збережіть поточний стан окремо (працює, поки сервер іде), у власну теку для кожного відновлення:
 
    ```bash
    cd /opt/calories-mcp
-   … run --rm --no-deps --entrypoint calories-mcp-backup calories-mcp --dir /data/before-restore
+   … run --rm --no-deps --entrypoint calories-mcp-backup calories-mcp --dir "/data/before-restore-$(date +%Y%m%d-%H%M%S)"
    ```
+
+   `$(date …)` розгортає shell на сервері ще до `sudo`, тож скрипт отримує одну готову теку, наприклад `/data/before-restore-20261213-142501` (на хості — `/var/lib/calories-mcp/before-restore-…`; скрипт створює її з правами 700, файл у ній — 600). Окрема тека потрібна, бо повторний запуск того ж дня в ту саму теку замінив би файл дня — друге відновлення за день стерло б єдину копію стану до першого. Ротація дивиться лише в теку, передану в `--dir` (щоденний таймер — лише в `backups`), тож теки `before-restore-…` ніколи не видаляються самі. Це особисті дані: лежать, поки власник не прибере їх сам.
 
 2. Виберіть копію: `sudo ls -la /var/lib/calories-mcp/backups`.
 3. Зупиніть сервер, покладіть копію на місце бази, приберіть старі `-wal`/`-shm` (вони від старої бази й зіпсували б відновлену), запустіть:

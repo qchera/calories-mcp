@@ -324,3 +324,51 @@ def test_the_backup_units_hold_no_secrets(text):
         r"^\s*(Environment|EnvironmentFile|LoadCredential|SetCredential)=", body, re.MULTILINE
     )
     assert "/etc/calories-mcp" not in body
+
+
+def runbook_section(heading: str) -> list[str]:
+    """The lines of the runbook section whose heading starts with `heading` (e.g. "### 10.1."),
+    up to the next heading of the same or a higher level."""
+    level = heading.split(" ", 1)[0]
+    lines = RUNBOOK.read_text().splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith(heading)]
+    assert len(starts) == 1, f"{RUNBOOK}: expected one section {heading!r}, found {len(starts)}"
+    end = next(
+        (
+            i
+            for i in range(starts[0] + 1, len(lines))
+            if re.match(rf"#{{1,{len(level)}}} ", lines[i])
+        ),
+        len(lines),
+    )
+    return lines[starts[0] + 1 : end]
+
+
+def first_line(lines: list[str], pattern: str) -> int:
+    found = [i for i, line in enumerate(lines) if re.search(pattern, line)]
+    assert found, f"no line matching {pattern!r}"
+    return found[0]
+
+
+def test_the_timer_is_enabled_only_after_the_image_is_rebuilt():
+    """A server deployed before B3 runs an image without calories-mcp-backup: after `git pull`
+    the image must be rebuilt (`up -d --build`) before the timer runs it, or every run fails."""
+    section = runbook_section("### 10.1.")
+
+    pull = first_line(section, r"\bgit pull\b")
+    build = first_line(section, r"^… up -d --build\b")
+    enable = first_line(section, r"systemctl enable --now calories-mcp-backup\.timer")
+    assert pull < build < enable
+
+
+def test_each_restore_snapshots_into_its_own_directory():
+    """make_backup replaces the day's file, so a fixed `--dir` loses the first pre-restore copy
+    when a second restore runs the same day: the directory carries the time of the run."""
+    section = runbook_section("### 10.3.")
+
+    (command,) = [line for line in section if f"--entrypoint {backup.PROG}" in line]
+    match = re.search(r"--dir\s+(\"[^\"]*\"|\S+)\s*$", command)
+    assert match, command
+    directory = match.group(1).strip('"')
+    assert directory.startswith("/data/before-restore-")
+    assert "$(date +%Y%m%d-%H%M%S)" in directory
