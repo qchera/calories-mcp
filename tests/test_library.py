@@ -1,0 +1,149 @@
+"""The food library: save, update and find (temporary database, synthetic foods)."""
+
+import pytest
+
+from calories_mcp import library
+from calories_mcp.errors import CaloriesError
+
+
+def save(conn, name="гранола axa", **fields):
+    values = {"kcal": 437.0, "protein": 9.5, "fat": 18.0, "carbs": 58.0, "source": "label"}
+    return library.save_food(conn, name=name, **{**values, **fields})
+
+
+def test_save_food_returns_per_100g_values_and_alias_keys(conn):
+    food = save(conn, brand=" Axa ", serving_g=40, aliases=["  Гранола ", "гранола", "Мюслі"])
+
+    assert food["name"] == "гранола axa"
+    assert food["brand"] == "Axa"
+    assert food["per_100g"] == {"kcal": 437.0, "protein": 9.5, "fat": 18.0, "carbs": 58.0}
+    assert food["serving_g"] == 40
+    assert food["verified"] is False
+    assert food["aliases"] == ["гранола", "мюслі"]
+
+
+def test_unknown_macro_is_stored_as_null_not_zero(conn):
+    food = save(conn, fat=None)
+
+    assert food["per_100g"]["fat"] is None
+    assert conn.execute("SELECT fat FROM foods").fetchone()[0] is None
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"name": "  "}, "can't be empty"),
+        ({"kcal": -1}, "kcal can't be negative"),
+        ({"serving_g": 0}, "serving_g must be greater than 0"),
+        ({"source": "guess"}, "source must be one of"),
+    ],
+)
+def test_save_food_rejects_bad_values(conn, fields, message):
+    with pytest.raises(CaloriesError, match=message):
+        save(conn, **fields)
+
+
+def test_duplicate_barcode_names_the_existing_food(conn):
+    first = save(conn, barcode="4820000000001")
+
+    with pytest.raises(CaloriesError, match=f'food {first["id"]} "гранола axa"'):
+        save(conn, name="інша гранола", barcode=" 4820000000001 ")
+    assert conn.execute("SELECT count(*) FROM foods").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("query", ["Гранола", "ГРАНОЛА AXA", "axa", "  гран  ", "мюслі"])
+def test_find_food_is_case_insensitive_for_cyrillic(conn, query):
+    """SQLite's lower() folds ASCII only; the search must still find "гранола axa"."""
+    food = save(conn, aliases=["Мюслі"])
+    save(conn, name="Йогурт грецький")
+
+    assert [found["id"] for found in library.find_food(conn, query=query)] == [food["id"]]
+
+
+def test_find_food_matches_every_word_across_name_brand_and_alias(conn):
+    food = save(conn, name="Гранола", brand="Axa", aliases=["сніданок"])
+    save(conn, name="Гранола", brand="Інша")
+
+    assert [f["id"] for f in library.find_food(conn, query="axa гранола")] == [food["id"]]
+    assert [f["id"] for f in library.find_food(conn, query="сніданок axa")] == [food["id"]]
+
+
+def test_find_food_puts_exact_matches_first(conn):
+    longer = save(conn, name="йогурт з ягодами")
+    exact = save(conn, name="Йогурт")
+    by_alias = save(conn, name="Греко", aliases=["йогурт"])
+
+    ids = [f["id"] for f in library.find_food(conn, query="йогурт")]
+
+    assert ids[2] == longer["id"]
+    assert set(ids[:2]) == {exact["id"], by_alias["id"]}
+
+
+def test_find_food_by_barcode(conn):
+    food = save(conn, barcode="4820000000001")
+    save(conn, name="інша", barcode="4820000000002")
+
+    assert [f["id"] for f in library.find_food(conn, barcode="4820000000001")] == [food["id"]]
+    assert library.find_food(conn, barcode="0000") == []
+
+
+def test_find_food_without_match_is_empty(conn):
+    save(conn)
+
+    assert library.find_food(conn, query="борщ") == []
+
+
+def test_find_food_needs_a_query_or_barcode(conn):
+    with pytest.raises(CaloriesError, match="query"):
+        library.find_food(conn)
+
+
+def test_find_food_returns_at_most_ten(conn):
+    for number in range(12):
+        save(conn, name=f"гранола {number}")
+
+    assert len(library.find_food(conn, query="гранола")) == library.FIND_LIMIT
+
+
+def test_update_food_changes_only_given_fields_and_aliases(conn):
+    food = save(conn, aliases=["гранола", "мюслі"])
+
+    updated = library.update_food(
+        conn,
+        food["id"],
+        {"kcal": 424.0, "fat": None, "verified": True},
+        add_aliases=["Axa"],
+        remove_aliases=["МЮСЛІ", "немає такого"],
+    )
+
+    assert updated["per_100g"] == {"kcal": 424.0, "protein": 9.5, "fat": 18.0, "carbs": 58.0}
+    assert updated["verified"] is True
+    assert updated["aliases"] == ["axa", "гранола"]
+
+
+def test_update_food_rename_is_found_by_new_name_only(conn):
+    food = save(conn)
+
+    library.update_food(conn, food["id"], {"name": "Гранола медова"})
+
+    assert [f["id"] for f in library.find_food(conn, query="медова")] == [food["id"]]
+    assert library.find_food(conn, query="axa") == []
+
+
+def test_update_food_rejects_a_barcode_of_another_food(conn):
+    save(conn, barcode="111")
+    other = save(conn, name="інша")
+
+    with pytest.raises(CaloriesError, match="already saved"):
+        library.update_food(conn, other["id"], {"barcode": "111"})
+    # Its own barcode again is fine.
+    library.update_food(conn, other["id"], {"barcode": "222"})
+    library.update_food(conn, other["id"], {"barcode": "222"})
+
+
+def test_update_food_unknown_id_and_nothing_to_change(conn):
+    with pytest.raises(CaloriesError, match="No food with id 99"):
+        library.update_food(conn, 99, {"kcal": 1.0})
+    food = save(conn)
+    with pytest.raises(CaloriesError, match="Nothing to change"):
+        library.update_food(conn, food["id"], {"kcal": None})
