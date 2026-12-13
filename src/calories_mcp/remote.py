@@ -56,15 +56,10 @@ class ConfigError(Exception):
 def load_token() -> str:
     """CALORIES_MCP_TOKEN, at least MIN_TOKEN_LENGTH characters; ConfigError otherwise."""
     token = os.environ.get(TOKEN_ENV, "")
-    if not token:
-        raise ConfigError(
-            f"{TOKEN_ENV} is not set. Generate one with `uv run calories-mcp-token` "
-            f"(at least {MIN_TOKEN_LENGTH} characters) and set it in the environment."
-        )
     if len(token) < MIN_TOKEN_LENGTH:
         raise ConfigError(
-            f"{TOKEN_ENV} is too short: it needs at least {MIN_TOKEN_LENGTH} characters. "
-            "Generate one with `uv run calories-mcp-token`."
+            f"{TOKEN_ENV} is not set or too short: it needs at least {MIN_TOKEN_LENGTH} "
+            "characters. Generate one with `uv run calories-mcp-token` and set it in the environment."
         )
     return token
 
@@ -72,13 +67,14 @@ def load_token() -> str:
 def bind_address() -> tuple[str, int]:
     """(host, port) from CALORIES_MCP_HOST / CALORIES_MCP_PORT; ConfigError for a bad port."""
     host = os.environ.get(HOST_ENV) or DEFAULT_HOST
-    raw_port = os.environ.get(PORT_ENV) or str(DEFAULT_PORT)
+    raw = os.environ.get(PORT_ENV)
+    message = f"{PORT_ENV} must be a port number from 1 to 65535."
     try:
-        port = int(raw_port)
+        port = DEFAULT_PORT if not raw else int(raw)
     except ValueError:
-        port = 0
+        raise ConfigError(message) from None
     if not 1 <= port <= 65535:
-        raise ConfigError(f"{PORT_ENV} must be a port number from 1 to 65535.")
+        raise ConfigError(message)
     return host, port
 
 
@@ -98,23 +94,29 @@ class BearerAuth:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         kind = scope["type"]
-        if kind == "lifespan" or (kind in ("http", "websocket") and self._allowed(scope)):
+        if kind not in ("http", "websocket"):
+            if kind == "lifespan":
+                await self.app(scope, receive, send)
+            return
+        if self._is_health(scope) or self._has_token(scope):
             await self.app(scope, receive, send)
         elif kind == "http":
             response = JSONResponse(
                 {"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"}
             )
             await response(scope, receive, send)
-        elif kind == "websocket":
+        else:
             await WebSocketClose(code=status.WS_1008_POLICY_VIOLATION)(scope, receive, send)
 
-    def _allowed(self, scope: Scope) -> bool:
-        if (
+    @staticmethod
+    def _is_health(scope: Scope) -> bool:
+        return (
             scope["type"] == "http"
             and scope["path"] == HEALTH_PATH
             and scope["method"] in ("GET", "HEAD")
-        ):
-            return True
+        )
+
+    def _has_token(self, scope: Scope) -> bool:
         values = [value for name, value in scope["headers"] if name == b"authorization"]
         if len(values) != 1:
             return False
@@ -143,8 +145,7 @@ def build_app(token: str) -> ASGIApp:
 
 
 def _serve(app: ASGIApp, host: str, port: int) -> None:
-    # Same as the SDK's `run_streamable_http_async`, but with logging left to the root logger
-    # (stderr) instead of uvicorn's config, whose access log goes to stdout.
+    # `log_config=None`: see the module docstring.
     uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_config=None)).run()
 
 

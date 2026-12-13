@@ -19,6 +19,13 @@ TOKEN = "synthetic-test-token-0123456789-abcdefghijk"
 WRONG_TOKEN = "wrong-token-0123456789-abcdefghijklmnopqrs"
 PROTOCOL = "2025-06-18"
 MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for name in (remote.TOKEN_ENV, remote.HOST_ENV, remote.PORT_ENV):
+        monkeypatch.delenv(name, raising=False)
 
 
 def rpc(method, params=None, request_id=1):
@@ -121,7 +128,6 @@ def test_tools_list_over_http_has_every_tool(client):
 
     assert response.status_code == 200
     names = [tool["name"] for tool in response.json()["result"]["tools"]]
-    assert len(names) == len(server.TOOLS)
     assert sorted(names) == sorted(fn.__name__ for fn, _, _ in server.TOOLS)
 
 
@@ -139,9 +145,7 @@ def test_tools_call_over_http_reads_the_database(client):
 
 @pytest.mark.parametrize("value", [None, "", "x" * 31], ids=["unset", "empty", "short"])
 def test_startup_refuses_a_missing_or_short_token(monkeypatch, capsys, value):
-    if value is None:
-        monkeypatch.delenv(remote.TOKEN_ENV, raising=False)
-    else:
+    if value is not None:
         monkeypatch.setenv(remote.TOKEN_ENV, value)
     monkeypatch.setattr(remote, "_serve", lambda *args: pytest.fail("must not serve"))
 
@@ -171,8 +175,6 @@ def test_load_token_accepts_32_characters(monkeypatch):
     ],
 )
 def test_bind_address_from_env(monkeypatch, env, expected):
-    monkeypatch.delenv(remote.HOST_ENV, raising=False)
-    monkeypatch.delenv(remote.PORT_ENV, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
@@ -194,7 +196,6 @@ def test_bad_port_refuses_to_start(monkeypatch, capsys, port):
 
 def test_run_serves_on_the_configured_address(monkeypatch):
     monkeypatch.setenv(remote.TOKEN_ENV, TOKEN)
-    monkeypatch.delenv(remote.HOST_ENV, raising=False)
     monkeypatch.setenv(remote.PORT_ENV, "8765")
     served = {}
 
@@ -223,14 +224,15 @@ def test_main_dispatches_on_the_http_flag(monkeypatch):
 
 def test_token_command_prints_a_fresh_long_token(capsys):
     remote.token_main()
-    first = capsys.readouterr().out
+    out1 = capsys.readouterr().out
     remote.token_main()
-    second = capsys.readouterr().out.strip()
+    out2 = capsys.readouterr().out
 
-    assert first.count("\n") == 1  # one line, nothing else
-    first = first.strip()
-    assert len(first) >= 32
-    assert first != second
+    for out in (out1, out2):  # one line, nothing else
+        assert out.endswith("\n")
+        assert out.count("\n") == 1
+    assert len(out1.strip()) >= 32
+    assert out1.strip() != out2.strip()
 
 
 # --- the token never reaches the logs ------------------------------------------------------
@@ -245,11 +247,9 @@ def test_token_is_never_logged(client, caplog):
     assert post_mcp(client, GET_DAY).status_code == 200
 
     assert caplog.records  # something was logged, so the check below means something
-    for record in caplog.records:
-        text = record.getMessage()
-        assert TOKEN not in text
-        assert WRONG_TOKEN not in text
-        assert "authorization" not in text.lower()
+    assert TOKEN not in caplog.text
+    assert WRONG_TOKEN not in caplog.text
+    assert "authorization" not in caplog.text.lower()
 
 
 # --- non-HTTP ASGI scopes ------------------------------------------------------------------
@@ -280,15 +280,21 @@ class RecordingApp:
             await JSONResponse({"inner": True})(scope, receive, send)
 
 
+@pytest.fixture
+def wrapped():
+    inner = RecordingApp()
+    with TestClient(remote.BearerAuth(inner, TOKEN)) as test_client:
+        yield inner, test_client
+
+
 @pytest.mark.parametrize(
     "headers",
     [{}, {"Authorization": f"Bearer {WRONG_TOKEN}"}],
     ids=["missing", "wrong"],
 )
-def test_websocket_without_the_token_is_closed_with_1008(headers):
-    inner = RecordingApp()
+def test_websocket_without_the_token_is_closed_with_1008(wrapped, headers):
+    inner, test_client = wrapped
     with (
-        TestClient(remote.BearerAuth(inner, TOKEN)) as test_client,
         pytest.raises(WebSocketDisconnect) as caught,
         test_client.websocket_connect("/mcp", headers=headers),
     ):
@@ -298,35 +304,31 @@ def test_websocket_without_the_token_is_closed_with_1008(headers):
     assert "websocket" not in inner.scopes
 
 
-def test_websocket_with_the_token_reaches_the_app():
-    inner = RecordingApp()
-    with (
-        TestClient(remote.BearerAuth(inner, TOKEN)) as test_client,
-        test_client.websocket_connect("/mcp", headers={"Authorization": f"Bearer {TOKEN}"}) as ws,
-    ):
+def test_websocket_with_the_token_reaches_the_app(wrapped):
+    inner, test_client = wrapped
+    with test_client.websocket_connect("/mcp", headers=AUTH) as ws:
         assert ws.receive_text() == "hello"
 
     assert "websocket" in inner.scopes
 
 
-def test_lifespan_passes_through_and_http_is_unchanged():
-    inner = RecordingApp()
-    with TestClient(remote.BearerAuth(inner, TOKEN)) as test_client:
-        assert inner.scopes == ["lifespan"]
-        assert test_client.get("/mcp").status_code == 401
-        allowed = test_client.get("/mcp", headers={"Authorization": f"Bearer {TOKEN}"})
+def test_lifespan_passes_through_and_http_is_unchanged(wrapped):
+    inner, test_client = wrapped
+    assert inner.scopes == ["lifespan"]
+    assert test_client.get("/mcp").status_code == 401
+    allowed = test_client.get("/mcp", headers=AUTH)
 
     assert allowed.status_code == 200
     assert allowed.json() == {"inner": True}
     assert inner.scopes == ["lifespan", "http"]
 
 
-def test_unknown_scope_type_does_not_reach_the_app():
-    inner = RecordingApp()
+def test_unknown_scope_type_does_not_reach_the_app(wrapped):
+    inner, _ = wrapped
 
     async def never(*args):
         raise AssertionError("must not be called")
 
     asyncio.run(remote.BearerAuth(inner, TOKEN)({"type": "custom"}, never, never))
 
-    assert inner.scopes == []
+    assert inner.scopes == ["lifespan"]  # only the fixture's TestClient startup
