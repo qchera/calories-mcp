@@ -1,6 +1,6 @@
 # Журнал задачі A5 — Open Food Facts у `find_food`
 
-- PR: TBD
+- PR: #5
 - Гілка: `feat/a5-open-food-facts`
 
 ## Очікуваний результат
@@ -72,3 +72,4 @@ print(json.dumps(off.OffClient().product(barcode), ensure_ascii=False, indent=2)
 
 | # | Раунд | Зауваження | Тест | Статус |
 | --- | --- | --- | --- | --- |
+| 1 | `/code-review high` | Штрихкод, введений як на упаковці — групами цифр («4 820237 692566») чи з дефісами, — не знаходився в бібліотеці (точний збіг) і не йшов до OFF (`clean_text` обрізав лише краї, внутрішні пробіли не проходили `isdigit()`): власник чув «немає ні в бібліотеці, ні в OFF». Тепер `text.normalize_barcode()` прибирає пробіли й дефіси (порожнє → `None`); її використовують `library.find_food`, `save_food`, `update_food` (у базі — канонічні цифри, тож UNIQUE-перевірка «barcode taken» спрацьовує за будь-якого написання) і `OffClient.find` / `product`. Не самі цифри після нормалізації — як і раніше, без запиту. Старі рядки бази з пробілами не переписуються | `tests/test_off.py::test_barcode_typed_in_groups_reaches_off_as_digits` (3 випадки: «4 820237 692566», «4820237-692566», « 4820237 - 692566 » → запит `/api/v2/product/4820237692566`, продукт повернуто), `test_barcode_not_all_digits_after_normalization_does_not_call_off`; `tests/test_library.py::test_save_food_stores_the_barcode_as_digits_only`, `test_update_food_stores_the_barcode_as_digits_only`, `test_duplicate_barcode_in_another_spelling_is_taken`; `tests/test_text.py::test_normalize_barcode_drops_spaces_and_hyphens` (7 випадків). До виправлення 6 падали: `assert [] == ['4820237692566']` (×3, OFF не викликався), `assert '4 820237 692566' == '4820237692566'`, `assert '4820237-692566' == '4820237692566'`, `DID NOT RAISE CaloriesError`; тест «не цифри → без запиту» проходив і до | виправлено, `26aa023` |
