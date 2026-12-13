@@ -24,7 +24,8 @@ owner's chat id, an integer). Missing or invalid: a message on stderr naming the
 its value, and exit code 2 (like `remote.py`).
 
 The token is part of every request URL (`/bot<token>/<method>`), so it must never reach a log:
-- the httpx2/httpcore2 loggers (which log request URLs at INFO/DEBUG) are set to WARNING;
+- the httpx2/httpcore2 loggers (which log request URLs at INFO/DEBUG) are set to WARNING in
+  `main`, right after the logging setup;
 - an HTTP failure is logged by its exception type or HTTP status only, never `str(error)`, the
   request or the URL (httpx2 errors may carry the URL), and is re-raised `from None`.
 
@@ -47,8 +48,8 @@ from typing import Any
 
 import httpx2
 
-from calories_mcp import dates, db, diary
-from calories_mcp.external import USER_AGENT
+from calories_mcp import dates, db, diary, external
+from calories_mcp.errors import ConfigError
 from calories_mcp.library import MACROS
 
 PROG = "calories-mcp-bot"
@@ -66,20 +67,12 @@ _TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{30,}")
 _CHAT_ID = re.compile(r"-?[0-9]+")
 HTTP_LOGGERS = ("httpx2", "httpcore2", "httpx", "httpcore")
 
-COMMANDS = [
-    {"command": "today", "description": "Сьогодні: що з'їдено, КБЖВ і сума"},
-    {"command": "week", "description": "Тиждень: суми по днях і середні"},
-]
 HELP = "Команди: /today — що з'їдено сьогодні, /week — підсумок за 7 днів."
 WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд")
 MACRO_HEADERS = ("ккал", "Б", "Ж", "В")
 NULL = "—"
 
 log = logging.getLogger("calories_mcp.bot")
-
-
-class ConfigError(Exception):
-    """The bot cannot start; the message names the env var, never its value."""
 
 
 def load_token() -> str:
@@ -125,7 +118,6 @@ class TelegramError(Exception):
     def __init__(self, code: int, description: str, retry_after: float | None = None) -> None:
         super().__init__(f"HTTP {code}: {description}")
         self.code = code
-        self.description = description
         self.retry_after = retry_after
 
 
@@ -133,13 +125,10 @@ class TelegramApi:
     """`call(method, payload)` → the `result` of a Bot API method. `transport` is for tests."""
 
     def __init__(self, token: str, transport: httpx2.BaseTransport | None = None) -> None:
-        quiet_http_logs()
-        self._http = httpx2.Client(
-            base_url=f"{API_URL}/bot{token}",
-            headers={"User-Agent": USER_AGENT},
-            timeout=HTTP_TIMEOUT,
-            transport=transport,
-        )
+        self._http = external.http_client(f"{API_URL}/bot{token}", transport, timeout=HTTP_TIMEOUT)
+
+    def close(self) -> None:
+        self._http.close()
 
     def call(self, method: str, payload: dict[str, Any]) -> Any:
         try:
@@ -221,6 +210,11 @@ def amount(entry: dict[str, Any]) -> str:
     return fmt(entry["grams"])
 
 
+def macro_cells(src: dict[str, Any], strong: bool = False) -> list[dict[str, Any]]:
+    """The kcal, protein, fat and carbs cells of `src` (an entry, totals, a day or averages)."""
+    return [cell(fmt(src[field]), strong=strong) for field in MACROS]
+
+
 def today_blocks(day: dict[str, Any]) -> list[dict[str, Any]]:
     """`/today` from `diary.get_day`: a table of the items and a bold totals row."""
     title = f"Сьогодні, {day_label(date.fromisoformat(day['date']))}"
@@ -235,7 +229,7 @@ def today_blocks(day: dict[str, Any]) -> list[dict[str, Any]]:
         [
             cell(entry["name"], align="left"),
             cell(amount(entry)),
-            *(cell(fmt(entry[field])) for field in MACROS),
+            *macro_cells(entry),
         ]
         for entry in day["entries"]
     ]
@@ -243,7 +237,7 @@ def today_blocks(day: dict[str, Any]) -> list[dict[str, Any]]:
     total_row = [
         cell("Разом", align="left", strong=True),
         cell(None),
-        *(cell(fmt(totals[field]), strong=True) for field in MACROS),
+        *macro_cells(totals, strong=True),
     ]
     blocks = [heading(title), table([header, *rows, total_row])]
     if totals["incomplete"]:
@@ -263,16 +257,18 @@ def week_blocks(week: dict[str, Any]) -> list[dict[str, Any]]:
     average = week["average"]
     if not average["days_with_entries"]:
         return [paragraph(f"{title}: записів немає.")]
-    header = [cell("День", align="left", header=True)]
-    header += [cell(name, header=True) for name in MACRO_HEADERS]
+    header = [
+        cell("День", align="left", header=True),
+        *(cell(name, header=True) for name in MACRO_HEADERS),
+    ]
     rows = []
     for day in week["days"]:
         when = date.fromisoformat(day["date"])
         label = f"{WEEKDAYS[when.weekday()]} {when.strftime('%d.%m')}"
-        rows.append([cell(label, align="left"), *(cell(fmt(day[field])) for field in MACROS)])
+        rows.append([cell(label, align="left"), *macro_cells(day)])
     average_row = [
         cell("Середнє", align="left", strong=True),
-        *(cell(fmt(average[field]), strong=True) for field in MACROS),
+        *macro_cells(average, strong=True),
     ]
     note = f"Середнє — за дні із записами: {average['days_with_entries']}."
     if average["days_incomplete"]:
@@ -280,12 +276,24 @@ def week_blocks(week: dict[str, Any]) -> list[dict[str, Any]]:
     return [heading(title), table([header, *rows, average_row]), paragraph(note)]
 
 
+# Each command: its menu description, the diary read and the blocks it is shown as.
+HANDLERS: dict[
+    str, tuple[str, Callable[..., dict[str, Any]], Callable[..., list[dict[str, Any]]]]
+] = {
+    "today": ("Сьогодні: що з'їдено, КБЖВ і сума", diary.get_day, today_blocks),
+    "week": ("Тиждень: суми по днях і середні", diary.get_week, week_blocks),
+}
+COMMANDS = [
+    {"command": name, "description": description} for name, (description, _, _) in HANDLERS.items()
+]
+
+
 # --- The bot -----------------------------------------------------------------------------
 
 
 def command_of(text: str) -> str | None:
     """ "/today", "/today@my_bot", "/TODAY extra" → "today"; not a command → None."""
-    first = text.strip().split(maxsplit=1)[0] if text.strip() else ""
+    first = (text.split(maxsplit=1) or [""])[0]
     if not first.startswith("/"):
         return None
     return first[1:].split("@", 1)[0].lower()
@@ -311,22 +319,18 @@ class Bot:
 
     def connect(self) -> sqlite3.Connection:
         """A read-only connection (`mode=ro`): no migration, no write can succeed."""
-        uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=db.BUSY_TIMEOUT_S)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return db.connect_readonly(self.db_path)
 
     def reply_blocks(self, text: str) -> list[dict[str, Any]]:
         command = command_of(text)
-        if command not in ("today", "week"):
+        if command not in HANDLERS:
             return [paragraph(HELP)]
+        _, read, blocks = HANDLERS[command]
         if not self.db_path.is_file():
             return [paragraph("Щоденника ще немає: жодного запису.")]
         try:
             with closing(self.connect()) as conn:
-                if command == "today":
-                    return today_blocks(diary.get_day(conn, self.today()))
-                return week_blocks(diary.get_week(conn, self.today()))
+                return blocks(read(conn, self.today()))
         except sqlite3.Error as error:
             log.warning("reading the diary failed: %s", type(error).__name__)
             return [paragraph("Не вдалося прочитати щоденник; спробуйте пізніше.")]
@@ -411,8 +415,11 @@ def main() -> None:
     logging.basicConfig(
         level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(levelname)s %(message)s"
     )
-    bot = Bot(TelegramApi(token), chat_id, db.db_path())
+    quiet_http_logs()
+    api = TelegramApi(token)
     try:
-        bot.run()
+        Bot(api, chat_id, db.db_path()).run()
     except KeyboardInterrupt:
         pass
+    finally:
+        api.close()

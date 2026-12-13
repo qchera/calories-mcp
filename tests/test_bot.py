@@ -20,6 +20,9 @@ STRANGER = 777
 TOKEN = "123456789:TEST-fake-token_abcdefghijklmnopqrstu"
 SECRET = TOKEN.split(":", 1)[1]
 API_URL_WITH_TOKEN = f"https://api.telegram.org/bot{TOKEN}/getUpdates"
+# The four nutrient columns in display order; spelled out here as the oracle, not library.MACROS.
+NUTRIENTS = ("kcal", "protein", "fat", "carbs")
+CONFLICT = httpx2.Response(409, json={"ok": False, "error_code": 409, "description": "Conflict"})
 
 
 class FakeTelegram:
@@ -49,13 +52,14 @@ class FakeTelegram:
         return httpx2.Response(200, json={"ok": True, "result": result})
 
     def sent(self) -> list[dict]:
-        return [body for method, body in self.calls if method in ("sendRichMessage", "sendMessage")]
+        return [body for method, body in self.calls if method == "sendRichMessage"]
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def restore_http_log_levels():
-    """`TelegramApi` sets the httpx2 loggers to WARNING for the whole process (that is the
-    point); put them back so other modules' tests still see httpx2's request lines."""
+    """`main` (via `quiet_http_logs`) sets the httpx2 loggers to WARNING for the whole process
+    (that is the point); put them back so other modules' tests still see httpx2's request
+    lines."""
     levels = {name: logging.getLogger(name).level for name in bot.HTTP_LOGGERS}
     yield
     for name, level in levels.items():
@@ -70,14 +74,18 @@ def telegram():
 @pytest.fixture
 def make_bot(telegram, tmp_db):
     sleeps: list[float] = []
+    apis: list[bot.TelegramApi] = []
 
     def make(today: date = TODAY) -> bot.Bot:
         api = bot.TelegramApi(TOKEN, transport=httpx2.MockTransport(telegram))
+        apis.append(api)
         made = bot.Bot(api, OWNER, tmp_db, today=lambda: today, sleep=sleeps.append)
         made.sleeps = sleeps
         return made
 
-    return make
+    yield make
+    for api in apis:
+        api.close()
 
 
 def message(update_id: int, text: str, chat_id: int = OWNER) -> dict:
@@ -100,6 +108,10 @@ def plain(text) -> str:
     if isinstance(text, str):
         return text
     return plain(text["text"])
+
+
+def kinds(sent: dict) -> list[str]:
+    return [b["type"] for b in sent["rich_message"]["blocks"]]
 
 
 def block(sent: dict, kind: str) -> dict:
@@ -211,12 +223,12 @@ def test_today_table_equals_get_day(diary_day, make_bot, telegram):
         assert row[0] == entry["name"]  # as is, nothing escaped
         expected_amount = shown(entry["grams"]) if entry["grams"] is not None else "1.5 порц."
         assert row[1] == expected_amount
-        assert row[2:] == [shown(entry[field]) for field in ("kcal", "protein", "fat", "carbs")]
+        assert row[2:] == [shown(entry[field]) for field in NUTRIENTS]
     totals = day["totals"]
     assert total == [
         "Разом",
         None,
-        *(shown(totals[f]) for f in ("kcal", "protein", "fat", "carbs")),
+        *(shown(totals[f]) for f in NUTRIENTS),
     ]
     # Numbers really are get_day's, not recomputed: the shown total parses back to it.
     assert float(total[2]) == totals["kcal"]
@@ -264,11 +276,11 @@ def test_week_rows_and_averages_equal_get_week(diary_day, make_bot, telegram):
         "Пн 07.12", "Вт 08.12", "Ср 09.12", "Чт 10.12", "Пт 11.12", "Сб 12.12", "Нд 13.12",
     ]  # fmt: skip
     for row, day in zip(days, week["days"], strict=True):
-        assert row[1:] == [shown(day[field]) for field in ("kcal", "protein", "fat", "carbs")]
+        assert row[1:] == [shown(day[field]) for field in NUTRIENTS]
     expected = week["average"]
     assert average == [
         "Середнє",
-        *(shown(expected[f]) for f in ("kcal", "protein", "fat", "carbs")),
+        *(shown(expected[f]) for f in NUTRIENTS),
     ]
     note = plain(block(sent, "paragraph")["text"])
     assert f"із записами: {expected['days_with_entries']}" in note
@@ -284,24 +296,26 @@ def test_week_uses_the_kyiv_today_it_is_given(diary_day, make_bot, telegram):
 # --- 4. empty day --------------------------------------------------------------------------
 
 
-def test_an_empty_day_is_a_text_line_not_an_empty_table(conn, make_bot, telegram):
-    sent = ask(make_bot, telegram, "/today")
+@pytest.mark.parametrize(
+    ("command", "line"),
+    [
+        ("/today", "Сьогодні, 13.12.2026: записів ще немає."),
+        ("/week", "Тиждень 07.12–13.12.2026: записів немає."),
+    ],
+)
+def test_an_empty_day_or_week_is_a_text_line_not_an_empty_table(
+    conn, make_bot, telegram, command, line
+):
+    sent = ask(make_bot, telegram, command)
 
-    kinds = [b["type"] for b in sent["rich_message"]["blocks"]]
-    assert kinds == ["paragraph"]
-    assert plain(block(sent, "paragraph")["text"]) == "Сьогодні, 13.12.2026: записів ще немає."
-
-
-def test_an_empty_week_is_a_text_line(conn, make_bot, telegram):
-    sent = ask(make_bot, telegram, "/week")
-
-    assert [b["type"] for b in sent["rich_message"]["blocks"]] == ["paragraph"]
+    assert kinds(sent) == ["paragraph"]
+    assert plain(block(sent, "paragraph")["text"]) == line
 
 
 def test_no_database_file_yet_is_a_text_line_and_creates_nothing(make_bot, telegram, tmp_db):
     sent = ask(make_bot, telegram, "/today")
 
-    assert [b["type"] for b in sent["rich_message"]["blocks"]] == ["paragraph"]
+    assert kinds(sent) == ["paragraph"]
     assert not tmp_db.exists()
 
 
@@ -324,40 +338,34 @@ def run_main_expecting_exit(monkeypatch, capsys) -> tuple[int, str]:
 
 
 @pytest.mark.parametrize(
-    "value", [None, "", "   ", "not-a-token", "123:short", f"«{TOKEN}»", "abc:" + "x" * 35]
-)
-def test_a_missing_or_invalid_token_exits_2_without_printing_it(
-    good_env, monkeypatch, capsys, value
+    ("name", "value"),
+    [
+        *(
+            (bot.TOKEN_ENV, value)
+            for value in [
+                None, "", "   ", "not-a-token", "123:short", f"«{TOKEN}»", "abc:" + "x" * 35
+            ]
+        ),
+        *(
+            (bot.CHAT_ID_ENV, value)
+            for value in [None, "", "abc", "12.5", "0", "1e5", "42 43"]
+        ),
+    ],
+)  # fmt: skip
+def test_a_missing_or_invalid_env_var_exits_2_without_printing_it(
+    good_env, monkeypatch, capsys, name, value
 ):
     if value is None:
-        monkeypatch.delenv(bot.TOKEN_ENV)
+        monkeypatch.delenv(name)
     else:
-        monkeypatch.setenv(bot.TOKEN_ENV, value)
+        monkeypatch.setenv(name, value)
 
     code, err = run_main_expecting_exit(monkeypatch, capsys)
 
     assert code == 2
-    assert bot.TOKEN_ENV in err
-    if value and value.strip():
-        assert value.strip() not in err
-    assert SECRET not in err
-
-
-@pytest.mark.parametrize("value", [None, "", "abc", "12.5", "0", "1e5", "42 43"])
-def test_a_missing_or_invalid_chat_id_exits_2_without_printing_it(
-    good_env, monkeypatch, capsys, value
-):
-    if value is None:
-        monkeypatch.delenv(bot.CHAT_ID_ENV)
-    else:
-        monkeypatch.setenv(bot.CHAT_ID_ENV, value)
-
-    code, err = run_main_expecting_exit(monkeypatch, capsys)
-
-    assert code == 2
-    assert bot.CHAT_ID_ENV in err
-    if value and value.strip() not in ("0",):
-        assert value not in err.replace(bot.CHAT_ID_ENV, "")
+    assert name in err
+    if value and value.strip() and value.strip() != "0":
+        assert value.strip() not in err.replace(name, "")
     assert SECRET not in err
 
 
@@ -369,7 +377,9 @@ def test_valid_env_is_accepted_with_whitespace_trimmed(monkeypatch):
     assert bot.load_chat_id() == -100123
 
 
-def test_main_starts_the_bot_with_a_valid_env(good_env, monkeypatch, tmp_db):
+def test_main_starts_the_bot_with_a_valid_env(
+    good_env, monkeypatch, tmp_db, restore_http_log_levels
+):
     started = []
     monkeypatch.setattr(bot.Bot, "run", lambda self: started.append(self))
 
@@ -382,8 +392,11 @@ def test_main_starts_the_bot_with_a_valid_env(good_env, monkeypatch, tmp_db):
 # --- 6. the token never reaches a log ------------------------------------------------------
 
 
-def test_the_token_is_never_logged(diary_day, make_bot, telegram, caplog, capsys):
+def test_the_token_is_never_logged(
+    diary_day, make_bot, telegram, caplog, capsys, restore_http_log_levels
+):
     caplog.set_level(logging.DEBUG)
+    bot.quiet_http_logs()  # what `main` does right after the logging setup
     made = make_bot()
     made.start()
     telegram.updates.append([message(1, "/today"), message(2, "/week")])
@@ -400,9 +413,7 @@ def test_the_token_is_never_logged(diary_day, make_bot, telegram, caplog, capsys
     telegram.fail.pop("getUpdates")
     telegram.updates.append([message(3, "/today")])
     made.step()
-    telegram.fail["getUpdates"] = httpx2.Response(
-        409, json={"ok": False, "error_code": 409, "description": "Conflict"}
-    )
+    telegram.fail["getUpdates"] = CONFLICT
     made.step()
     telegram.fail["getUpdates"] = httpx2.Response(
         401, json={"ok": False, "error_code": 401, "description": "Unauthorized"}
@@ -440,9 +451,7 @@ def test_errors_back_off_and_do_not_stop_the_loop(make_bot, telegram):
         429, json={"ok": False, "error_code": 429, "parameters": {"retry_after": 7}}
     )
     made.step()
-    telegram.fail["getUpdates"] = httpx2.Response(
-        409, json={"ok": False, "error_code": 409, "description": "Conflict"}
-    )
+    telegram.fail["getUpdates"] = CONFLICT
     made.step()
 
     assert made.sleeps == [bot.BACKOFF_S, 7.0, bot.CONFLICT_BACKOFF_S]
@@ -496,5 +505,5 @@ def test_new_entries_show_on_the_next_command(conn, make_bot, telegram):
     made.poll()
 
     first, second = telegram.sent()
-    assert [b["type"] for b in first["rich_message"]["blocks"]] == ["paragraph"]
+    assert kinds(first) == ["paragraph"]
     assert rows(second)[1][0] == "Банан"

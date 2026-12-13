@@ -63,9 +63,8 @@ def _make_dir(path: Path) -> None:
 
 def _copy(source: Path, target: Path) -> None:
     """Copy `source` into the (empty) file `target` and make it a checked, standalone db."""
-    uri = f"{source.resolve().as_uri()}?mode=ro"
     with (
-        closing(sqlite3.connect(uri, uri=True, timeout=db.BUSY_TIMEOUT_S)) as src,
+        closing(db.connect_readonly(source)) as src,
         closing(sqlite3.connect(target)) as dst,
     ):
         src.backup(dst)
