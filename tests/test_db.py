@@ -7,10 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from calories_mcp import db
-from calories_mcp.text import normalize_key
+from calories_mcp import db, library
+from calories_mcp.text import normalize_barcode, normalize_key
 
 TABLES = {"foods", "food_aliases", "recipes", "recipe_items", "entries"}
+LATEST = len(db.migrations())
 
 
 @pytest.fixture
@@ -71,19 +72,19 @@ def test_migrate_from_scratch_creates_tables_and_sets_version(tmp_path):
     assert table_names(conn) == set()
     assert db.schema_version(conn) == 0
 
-    assert db.migrate(conn) == 1
+    assert db.migrate(conn) == LATEST
 
     assert table_names(conn) == TABLES
-    assert db.schema_version(conn) == 1
+    assert db.schema_version(conn) == LATEST
 
 
 def test_migrate_again_is_a_no_op(conn):
     food_id = add_food(conn)
     schema_before = conn.execute("SELECT sql FROM sqlite_schema ORDER BY name").fetchall()
 
-    assert db.migrate(conn) == 1
+    assert db.migrate(conn) == LATEST
 
-    assert db.schema_version(conn) == 1
+    assert db.schema_version(conn) == LATEST
     assert conn.execute("SELECT sql FROM sqlite_schema ORDER BY name").fetchall() == schema_before
     assert conn.execute("SELECT id FROM foods").fetchall()[0]["id"] == food_id
 
@@ -111,7 +112,61 @@ def test_failed_migration_rolls_back(tmp_path, monkeypatch):
 
 
 def test_migrations_are_packaged_in_order():
-    assert [v for v, _ in db.migrations()] == [1]
+    assert [v for v, _ in db.migrations()] == [1, 2]
+
+
+def migrate_to(conn, monkeypatch, version):
+    """Apply the packaged migrations up to `version` only: a database of an older release."""
+    older = db.migrations()[:version]
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "migrations", lambda: older)
+        db.migrate(conn)
+
+
+@pytest.mark.parametrize(
+    ("stored", "canonical"),
+    [
+        ("4 820237 692566", "4820237692566"),
+        ("4820237-692566", "4820237692566"),
+        ("012345678905", "0012345678905"),
+        ("0 12345 67890 5", "0012345678905"),
+        ("96385074", "96385074"),
+        ("4820237692566", "4820237692566"),
+        ("abcdefghijkl", "abcdefghijkl"),
+    ],
+)
+def test_migration_0002_rewrites_barcodes_to_the_canonical_form(
+    tmp_path, monkeypatch, stored, canonical
+):
+    """Rows saved before the canonical form (digit groups, 12-digit UPC-A) are rewritten to
+    what `normalize_barcode()` gives, so `find_food` by the typed code finds them."""
+    conn = db.connect(tmp_path / "calories.db")
+    migrate_to(conn, monkeypatch, 1)
+    food_id = add_food(conn, barcode=stored)
+
+    assert db.migrate(conn) == LATEST
+
+    assert normalize_barcode(stored) == canonical
+    row = conn.execute("SELECT barcode FROM foods WHERE id = ?", (food_id,)).fetchone()
+    assert row["barcode"] == canonical
+    assert [food["id"] for food in library.find_food(conn, barcode=stored)] == [food_id]
+
+
+def test_migration_0002_with_a_duplicate_fails_and_stays_at_version_1(tmp_path, monkeypatch):
+    """Two rows that collapse to one canonical barcode break UNIQUE: migrate() fails loudly
+    and rolls the whole migration back."""
+    conn = db.connect(tmp_path / "calories.db")
+    migrate_to(conn, monkeypatch, 1)
+    add_food(conn, name="a", barcode="0012345678905")
+    add_food(conn, name="b", barcode="012345678905")
+
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+        db.migrate(conn)
+
+    assert db.schema_version(conn) == 1
+    assert not conn.in_transaction
+    barcodes = {row["barcode"] for row in conn.execute("SELECT barcode FROM foods")}
+    assert barcodes == {"0012345678905", "012345678905"}
 
 
 def test_connection_settings(conn):
@@ -299,10 +354,10 @@ def test_migrate_after_another_connection_migrated_is_a_no_op(tmp_path, monkeypa
 
     monkeypatch.setattr(db, "schema_version", schema_version_with_a_racing_migration)
 
-    assert db.migrate(conn_b) == 1
+    assert db.migrate(conn_b) == LATEST
 
     assert stale == [0]
-    assert read_version(conn_b) == 1
+    assert read_version(conn_b) == LATEST
     assert table_names(conn_b) == TABLES
     assert not conn_b.in_transaction
     conn_a.close()

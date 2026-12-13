@@ -100,7 +100,8 @@ def _text(value: Any) -> str | None:
 
 def product_out(product: dict[str, Any]) -> dict[str, Any]:
     """An OFF product as returned to the model: like a library food, without `id`, with
-    `source` "off" and `source_ref` = barcode."""
+    `source` "off" and `source_ref` = barcode, both in `normalize_barcode()`'s canonical form
+    (what `save_food` stores and the owner's typed code normalizes to)."""
     nutriments = product.get("nutriments")
     if not isinstance(nutriments, dict):
         nutriments = {}
@@ -108,7 +109,7 @@ def product_out(product: dict[str, Any]) -> dict[str, Any]:
     serving = (
         None if unit not in (None, "g") else _number(product.get("serving_quantity"), SERVING_G)
     )
-    code = _text(product.get("code"))
+    code = normalize_barcode(_text(product.get("code")))
     return {
         "name": _text(product.get("product_name")),
         "brand": _text(product.get("brands")),

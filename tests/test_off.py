@@ -95,6 +95,44 @@ def test_barcode_typed_in_groups_reaches_off_as_digits(conn, monkeypatch, typed)
     assert request.url.path == f"/api/v2/product/{AXA}"
 
 
+UPC_A = "012345678905"  # As printed on a US pack: 12 digits.
+UPC_AS_EAN = "0012345678905"  # What OFF returns as `code` for it (checked live 13.12.2026).
+
+
+def test_off_product_saved_from_its_code_is_found_by_the_typed_upc_a(conn, monkeypatch):
+    """The owner types the 12-digit UPC-A; OFF answers code "0012345678905". After saving that
+    product, the typed UPC-A finds it in the library without asking OFF again."""
+    product = off_fixture("product_found.json").replace(AXA, UPC_AS_EAN)
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx2.Response(200, text=product)
+
+    install_off(monkeypatch, handler)
+    (found,) = tools.find_food(barcode=UPC_A)["off_results"]
+    tools.save_food(
+        name=found["name"], barcode=found["barcode"], source="off",
+        source_ref=found["source_ref"], **found["per_100g"],
+    )  # fmt: skip
+
+    result = tools.find_food(barcode=UPC_A)
+
+    assert [food["barcode"] for food in result["foods"]] == [UPC_AS_EAN]
+    assert "off_results" not in result
+    (request,) = requests  # Only the first lookup reached OFF.
+    assert request.url.path == f"/api/v2/product/{UPC_AS_EAN}"
+
+
+@pytest.mark.parametrize("code", [UPC_A, "0 12345 67890 5", UPC_AS_EAN])
+def test_product_out_gives_the_canonical_barcode(code):
+    """Whatever spelling OFF sends, `barcode` and `source_ref` are `normalize_barcode()`'s
+    form: what a saved row holds and the owner's typed code normalizes to."""
+    found = off.product_out({"code": code})
+
+    assert found["barcode"] == found["source_ref"] == UPC_AS_EAN
+
+
 def test_barcode_not_all_digits_after_normalization_does_not_call_off():
     stub = OffStub("product_found.json")
     client = off_client(stub)

@@ -135,6 +135,29 @@ def test_duplicate_barcode_in_another_spelling_is_taken(conn):
     assert conn.execute("SELECT count(*) FROM foods WHERE barcode IS NOT NULL").fetchone()[0] == 1
 
 
+def test_save_food_stores_a_upc_a_as_the_13_digit_ean(conn):
+    """A 12-digit UPC-A is stored with a leading 0, the form Open Food Facts returns, so the
+    owner's typed UPC and an OFF product's code meet in one row."""
+    food = save_food(conn, barcode="012345678905")
+
+    assert food["barcode"] == "0012345678905"
+    assert [f["id"] for f in library.find_food(conn, barcode="012345678905")] == [food["id"]]
+    assert [f["id"] for f in library.find_food(conn, barcode="0012345678905")] == [food["id"]]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"), [("012345678905", "0012345678905"), ("0012345678905", "0 12345 67890 5")]
+)
+def test_duplicate_upc_a_and_ean_13_spelling_is_taken(conn, first, second):
+    saved = save_food(conn, barcode=first)
+
+    with pytest.raises(CaloriesError, match=f'food {saved["id"]} "гранола axa"'):
+        save_food(conn, name="інша гранола", barcode=second)
+    other = save_food(conn, name="інша гранола")
+    with pytest.raises(CaloriesError, match=f'food {saved["id"]} "гранола axa"'):
+        library.update_food(conn, other["id"], {"barcode": second})
+
+
 def test_find_food_without_match_is_empty(conn):
     save_food(conn)
 
