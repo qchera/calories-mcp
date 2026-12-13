@@ -5,7 +5,7 @@ import unicodedata
 import pytest
 
 from calories_mcp.errors import CaloriesError
-from calories_mcp.text import normalize_key
+from calories_mcp.text import normalize_barcode, normalize_key
 
 
 @pytest.mark.parametrize(
@@ -26,3 +26,19 @@ def test_normalize_key(text, expected):
 def test_normalize_key_rejects_empty(text):
     with pytest.raises(CaloriesError):
         normalize_key(text)
+
+
+@pytest.mark.parametrize(
+    ("barcode", "expected"),
+    [
+        ("4 820237 692566", "4820237692566"),
+        ("4820237-692566", "4820237692566"),
+        ("\t4820237\u00a0692566\n", "4820237692566"),
+        ("4820237692566", "4820237692566"),
+        (" - ", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_normalize_barcode_drops_spaces_and_hyphens(barcode, expected):
+    assert normalize_barcode(barcode) == expected

@@ -103,6 +103,38 @@ def test_find_food_by_barcode(conn):
     assert library.find_food(conn, barcode="0000") == []
 
 
+GROUPED = "4 820237 692566"  # As printed on the pack, in digit groups.
+
+
+def test_save_food_stores_the_barcode_as_digits_only(conn):
+    """A barcode typed in digit groups or with hyphens is stored canonical, so an exact
+    lookup by the plain code finds it."""
+    food = save_food(conn, barcode=GROUPED)
+
+    assert food["barcode"] == "4820237692566"
+    assert [f["id"] for f in library.find_food(conn, barcode="4820237692566")] == [food["id"]]
+    assert [f["id"] for f in library.find_food(conn, barcode="4820237-692566")] == [food["id"]]
+
+
+def test_update_food_stores_the_barcode_as_digits_only(conn):
+    food = save_food(conn)
+
+    assert library.update_food(conn, food["id"], {"barcode": "4820237-692566"})["barcode"] == (
+        "4820237692566"
+    )
+
+
+def test_duplicate_barcode_in_another_spelling_is_taken(conn):
+    first = save_food(conn, barcode=GROUPED)
+
+    with pytest.raises(CaloriesError, match=f'food {first["id"]} "гранола axa"'):
+        save_food(conn, name="інша гранола", barcode="4820237 692566")
+    other = save_food(conn, name="інша гранола")
+    with pytest.raises(CaloriesError, match=f'food {first["id"]} "гранола axa"'):
+        library.update_food(conn, other["id"], {"barcode": "4820237-692566"})
+    assert conn.execute("SELECT count(*) FROM foods WHERE barcode IS NOT NULL").fetchone()[0] == 1
+
+
 def test_find_food_without_match_is_empty(conn):
     save_food(conn)
 

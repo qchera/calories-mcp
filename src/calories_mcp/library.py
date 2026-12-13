@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
 from calories_mcp.errors import CaloriesError
-from calories_mcp.text import normalize_key
+from calories_mcp.text import normalize_barcode, normalize_key
 
 MACROS = ("kcal", "protein", "fat", "carbs")
 Source = Literal["off", "usda", "label", "estimate"]
@@ -205,7 +205,7 @@ def save_food(
     values = {
         "name": clean_text(name),
         "brand": clean_text(brand),
-        "barcode": clean_text(barcode),
+        "barcode": normalize_barcode(barcode),
         "kcal": kcal,
         "protein": protein,
         "fat": fat,
@@ -245,9 +245,11 @@ def update_food(
     if unknown:
         raise ValueError(f"update_food can't change {sorted(unknown)}")  # A programming error.
     values = {field: value for field, value in changes.items() if value is not None}
-    for field in ("name", "brand", "barcode", "source_ref"):
+    for field in ("name", "brand", "source_ref"):
         if field in values:
             values[field] = clean_text(values[field])  # A blank name becomes None: rejected below.
+    if "barcode" in values:
+        values["barcode"] = normalize_barcode(values["barcode"])
     if "verified" in values:
         values["verified"] = int(values["verified"])
     add_keys, remove_keys = _alias_keys(add_aliases), _alias_keys(remove_aliases)
@@ -276,10 +278,10 @@ def update_food(
 def find_food(
     conn: sqlite3.Connection, query: str | None = None, barcode: str | None = None
 ) -> list[dict[str, Any]]:
-    """Foods matching `barcode` exactly, else every word of `query` (as a `normalize_key()`
+    """Foods matching `barcode` exactly (as `normalize_barcode()` digits), else every word of `query` (as a `normalize_key()`
     substring) in the name, brand or aliases. Exact name/alias matches and verified foods
     come first; at most `FIND_LIMIT`. No match is an empty list, not an error."""
-    barcode = clean_text(barcode)
+    barcode = normalize_barcode(barcode)
     if barcode is not None:
         row = conn.execute("SELECT * FROM foods WHERE barcode = ?", (barcode,)).fetchone()
         if row is not None or query is None:

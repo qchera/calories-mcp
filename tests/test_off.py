@@ -82,6 +82,28 @@ def test_off_result_saves_through_save_food(conn, monkeypatch):
     assert tools.find_food(barcode=AXA)["foods"][0]["id"] == saved["id"]
 
 
+@pytest.mark.parametrize("typed", ["4 820237 692566", "4820237-692566", " 4820237 - 692566 "])
+def test_barcode_typed_in_groups_reaches_off_as_digits(conn, monkeypatch, typed):
+    """A barcode as printed on the pack (digit groups, hyphens) is sent as plain digits."""
+    stub = OffStub("product_found.json")
+    install_off(monkeypatch, stub)
+
+    result = tools.find_food(barcode=typed)
+
+    assert [found["barcode"] for found in result["off_results"]] == [AXA]
+    (request,) = stub.requests
+    assert request.url.path == f"/api/v2/product/{AXA}"
+
+
+def test_barcode_not_all_digits_after_normalization_does_not_call_off():
+    stub = OffStub("product_found.json")
+    client = off_client(stub)
+
+    assert client.find(None, "48-20 abc") == []
+    assert client.product("4820 x") is None
+    assert stub.requests == []
+
+
 def test_product_not_found_is_an_empty_list(conn, monkeypatch):
     install_off(monkeypatch, OffStub("product_not_found.json"))
 

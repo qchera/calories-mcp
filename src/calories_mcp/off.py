@@ -30,6 +30,7 @@ import httpx2
 
 from calories_mcp.errors import CaloriesError
 from calories_mcp.library import MACROS, NUTRIENT_RANGES, SERVING_G, Range, clean_text, round1
+from calories_mcp.text import normalize_barcode
 
 BASE_URL = "https://world.openfoodfacts.org"
 USER_AGENT = f"calories-mcp/{version('calories-mcp')}"
@@ -146,7 +147,7 @@ class OffClient:
         """OFF candidates, by the library's rule (`library.find_food`): the product with
         `barcode` first; when the barcode finds nothing (or isn't a code) and a query is
         given, a search by name."""
-        barcode = clean_text(barcode)
+        barcode = normalize_barcode(barcode)
         if barcode is not None:
             found = self.product(barcode)
             if found is not None or query is None:
@@ -156,8 +157,10 @@ class OffClient:
         return self.search(query)
 
     def product(self, barcode: str) -> dict[str, Any] | None:
-        """The product with this (trimmed) barcode; None when OFF doesn't have it or it is
-        not a barcode (digits only; then without a request)."""
+        """The product with this barcode (`normalize_barcode()`: digit groups and hyphens
+        allowed); None when OFF doesn't have it or it is not a barcode (digits only; then
+        without a request)."""
+        barcode = normalize_barcode(barcode) or ""
         if not (barcode.isascii() and barcode.isdigit()):
             return None
         self.product_reads.acquire()
