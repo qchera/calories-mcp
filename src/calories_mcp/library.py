@@ -1,0 +1,234 @@
+"""The personal food library: saving, correcting and finding foods (per 100 g).
+
+Plain functions taking an open connection; a write runs in one transaction (`with conn:`).
+A nutrient the owner doesn't know is `None` (NULL), never 0.
+
+Search matches `normalize_key()` keys computed in Python: SQLite's lower() and NOCASE fold
+ASCII only, so a `food_key()` SQL function is registered on the connection for name and
+brand, and aliases are stored as keys already. The food's own name is not stored as an
+alias: a renamed food would keep its old name as a stale alias.
+"""
+
+import sqlite3
+from collections.abc import Iterable
+from typing import Any
+
+from calories_mcp.errors import CaloriesError
+from calories_mcp.text import normalize_key
+
+MACROS = ("kcal", "protein", "fat", "carbs")
+SOURCES = ("off", "usda", "label", "estimate")
+# Columns update_food may change, besides aliases.
+EDITABLE = ("name", "brand", "barcode", *MACROS, "serving_g", "source", "source_ref", "verified")
+FIND_LIMIT = 10
+
+
+def round1(value: float | None) -> float | None:
+    """A number for output: one decimal; the database keeps full precision."""
+    return None if value is None else round(value, 1)
+
+
+def _food_key(text: str | None) -> str | None:
+    """`normalize_key()` for SQL: NULL or blank text gives NULL instead of an error."""
+    if text is None or not text.strip():
+        return None
+    return normalize_key(text)
+
+
+def _register_food_key(conn: sqlite3.Connection) -> None:
+    conn.create_function("food_key", 1, _food_key, deterministic=True)
+
+
+def _clean(text: str | None) -> str | None:
+    """Trimmed text, or None for missing or blank."""
+    if text is None:
+        return None
+    text = text.strip()
+    return text or None
+
+
+def _check_values(values: dict[str, Any]) -> None:
+    for field in MACROS:
+        if values.get(field) is not None and values[field] < 0:
+            raise CaloriesError(f"{field} can't be negative")
+    if values.get("serving_g") is not None and values["serving_g"] <= 0:
+        raise CaloriesError("serving_g must be greater than 0")
+    if "source" in values and values["source"] not in SOURCES:
+        raise CaloriesError(f"source must be one of {', '.join(SOURCES)}")
+    if "name" in values and values["name"] is None:
+        raise CaloriesError("A name can't be empty")
+
+
+def _check_barcode_free(conn: sqlite3.Connection, barcode: str | None, food_id: int | None) -> None:
+    if barcode is None:
+        return
+    row = conn.execute(
+        "SELECT id, name FROM foods WHERE barcode = ? AND id IS NOT ?", (barcode, food_id)
+    ).fetchone()
+    if row:
+        raise CaloriesError(
+            f'Barcode {barcode} is already saved as food {row["id"]} "{row["name"]}"; '
+            "use update_food to correct that food"
+        )
+
+
+def _alias_keys(aliases: Iterable[str]) -> list[str]:
+    return list(dict.fromkeys(normalize_key(alias) for alias in aliases))
+
+
+def get_food(conn: sqlite3.Connection, food_id: int) -> dict[str, Any]:
+    """The food as returned to the model: per-100 g macros, serving, source and aliases."""
+    row = conn.execute("SELECT * FROM foods WHERE id = ?", (food_id,)).fetchone()
+    if row is None:
+        raise CaloriesError(f"No food with id {food_id} in the library")
+    return _food_out(conn, row)
+
+
+def _food_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    aliases = [
+        alias
+        for (alias,) in conn.execute(
+            "SELECT alias FROM food_aliases WHERE food_id = ? ORDER BY alias", (row["id"],)
+        )
+    ]
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "brand": row["brand"],
+        "barcode": row["barcode"],
+        "per_100g": {field: round1(row[field]) for field in MACROS},
+        "serving_g": round1(row["serving_g"]),
+        "source": row["source"],
+        "source_ref": row["source_ref"],
+        "verified": bool(row["verified"]),
+        "aliases": aliases,
+    }
+
+
+def save_food(
+    conn: sqlite3.Connection,
+    *,
+    name: str,
+    kcal: float | None,
+    protein: float | None,
+    fat: float | None,
+    carbs: float | None,
+    source: str,
+    brand: str | None = None,
+    barcode: str | None = None,
+    serving_g: float | None = None,
+    source_ref: str | None = None,
+    verified: bool = False,
+    aliases: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Add a food (nutrients per 100 g) with its aliases; a taken barcode is an error."""
+    normalize_key(name)  # Rejects an empty name with a CaloriesError.
+    values = {
+        "name": _clean(name),
+        "brand": _clean(brand),
+        "barcode": _clean(barcode),
+        "kcal": kcal,
+        "protein": protein,
+        "fat": fat,
+        "carbs": carbs,
+        "serving_g": serving_g,
+        "source": source,
+        "source_ref": _clean(source_ref),
+        "verified": int(verified),
+    }
+    _check_values(values)
+    keys = _alias_keys(aliases)
+    with conn:
+        _check_barcode_free(conn, values["barcode"], None)
+        cursor = conn.execute(
+            f"INSERT INTO foods ({', '.join(values)}) VALUES ({', '.join('?' for _ in values)})",
+            list(values.values()),
+        )
+        food_id = cursor.lastrowid
+        conn.executemany(
+            "INSERT INTO food_aliases (food_id, alias) VALUES (?, ?)",
+            [(food_id, key) for key in keys],
+        )
+    return get_food(conn, food_id)
+
+
+def update_food(
+    conn: sqlite3.Connection,
+    food_id: int,
+    changes: dict[str, Any],
+    add_aliases: Iterable[str] = (),
+    remove_aliases: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Change the given columns of a food and add/remove aliases; diary entries keep their
+    snapshot. `changes` holds only the columns to change (a None value is not "unknown" here,
+    it's skipped)."""
+    unknown = set(changes) - set(EDITABLE)
+    if unknown:
+        raise ValueError(f"update_food can't change {sorted(unknown)}")  # A programming error.
+    values = {field: value for field, value in changes.items() if value is not None}
+    for field in ("name", "brand", "barcode", "source_ref"):
+        if field in values:
+            if field == "name":
+                normalize_key(values[field])
+            values[field] = _clean(values[field])
+    if "verified" in values:
+        values["verified"] = int(values["verified"])
+    add_keys, remove_keys = _alias_keys(add_aliases), _alias_keys(remove_aliases)
+    if not values and not add_keys and not remove_keys:
+        raise CaloriesError("Nothing to change: give at least one field or alias")
+    _check_values(values)
+    get_food(conn, food_id)  # Unknown id -> CaloriesError.
+    with conn:
+        if values:
+            _check_barcode_free(conn, values.get("barcode"), food_id)
+            assignments = ", ".join(f"{field} = ?" for field in values)
+            conn.execute(
+                f"UPDATE foods SET {assignments} WHERE id = ?", [*values.values(), food_id]
+            )
+        conn.executemany(
+            "DELETE FROM food_aliases WHERE food_id = ? AND alias = ?",
+            [(food_id, key) for key in remove_keys],
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO food_aliases (food_id, alias) VALUES (?, ?)",
+            [(food_id, key) for key in add_keys],
+        )
+    return get_food(conn, food_id)
+
+
+def find_food(
+    conn: sqlite3.Connection, query: str | None = None, barcode: str | None = None
+) -> list[dict[str, Any]]:
+    """Foods matching `barcode` exactly, else every word of `query` (as a `normalize_key()`
+    substring) in the name, brand or aliases. Exact name/alias matches and verified foods
+    come first; at most `FIND_LIMIT`. No match is an empty list, not an error."""
+    barcode = _clean(barcode)
+    if barcode is not None:
+        row = conn.execute("SELECT * FROM foods WHERE barcode = ?", (barcode,)).fetchone()
+        if row is not None or query is None:
+            return [] if row is None else [_food_out(conn, row)]
+    if query is None or not query.strip():
+        raise CaloriesError("Give a query (food name) or a barcode")
+    key = normalize_key(query)
+    _register_food_key(conn)
+    words = key.split(" ")
+    rows = conn.execute(
+        f"""
+        WITH haystack AS (
+            SELECT f.id,
+                   food_key(f.name) || ' ' || coalesce(food_key(f.brand), '') || ' '
+                   || coalesce((SELECT group_concat(a.alias, ' ') FROM food_aliases a
+                                WHERE a.food_id = f.id), '') AS text,
+                   food_key(f.name) = :key
+                   OR EXISTS (SELECT 1 FROM food_aliases a
+                              WHERE a.food_id = f.id AND a.alias = :key) AS exact
+            FROM foods f
+        )
+        SELECT f.* FROM foods f JOIN haystack h ON h.id = f.id
+        WHERE {" AND ".join(f"instr(h.text, :w{i}) > 0" for i in range(len(words)))}
+        ORDER BY h.exact DESC, f.verified DESC, f.name, f.id
+        LIMIT {FIND_LIMIT}
+        """,
+        {"key": key, **{f"w{i}": word for i, word in enumerate(words)}},
+    ).fetchall()
+    return [_food_out(conn, row) for row in rows]

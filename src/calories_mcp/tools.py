@@ -1,0 +1,157 @@
+"""The MCP tool functions: thin wrappers that parse arguments and call `library` / `diary`.
+
+Each call opens its own short-lived connection: sync tools run on worker threads, and a
+sqlite3 connection must not be shared between threads. The schema is migrated once, when the
+server is built (`server.build_server`). Argument names, types and `Field` descriptions become
+the tool's input schema; docstrings are not used as descriptions (see `server.TOOLS`).
+"""
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
+
+from calories_mcp import db, diary, library
+from calories_mcp.dates import parse_date
+from calories_mcp.diary import LogItem
+
+Source = Literal["off", "usda", "label", "estimate"]
+Per100 = Annotated[
+    float | None, Field(ge=0, description="Per 100 g; null if unknown (never guess 0)")
+]
+DateArg = Annotated[
+    str | None, Field(description='YYYY-MM-DD, "today" or "yesterday" (Kyiv); default today')
+]
+
+
+@contextmanager
+def _connection() -> Iterator[sqlite3.Connection]:
+    with closing(db.connect()) as conn:
+        yield conn
+
+
+def _day(value: str | None):
+    return None if value is None else parse_date(value)
+
+
+def save_food(
+    name: str,
+    kcal: Per100,
+    protein: Per100,
+    fat: Per100,
+    carbs: Per100,
+    source: Annotated[
+        Source,
+        Field(description="off = Open Food Facts, usda, label = from the label, estimate"),
+    ],
+    brand: str | None = None,
+    barcode: str | None = None,
+    serving_g: Annotated[float | None, Field(gt=0, description="One serving in grams")] = None,
+    source_ref: Annotated[str | None, Field(description="OFF code or USDA FDC id")] = None,
+    verified: Annotated[bool, Field(description="The owner checked it against the label")] = False,
+    aliases: Annotated[
+        list[str] | None, Field(description="What the owner calls it, e.g. гранола")
+    ] = None,
+) -> dict[str, Any]:
+    with _connection() as conn:
+        return library.save_food(
+            conn,
+            name=name,
+            kcal=kcal,
+            protein=protein,
+            fat=fat,
+            carbs=carbs,
+            source=source,
+            brand=brand,
+            barcode=barcode,
+            serving_g=serving_g,
+            source_ref=source_ref,
+            verified=verified,
+            aliases=aliases or (),
+        )
+
+
+def update_food(
+    food_id: int,
+    name: str | None = None,
+    brand: str | None = None,
+    barcode: str | None = None,
+    kcal: Annotated[float | None, Field(ge=0, description="Per 100 g")] = None,
+    protein: Annotated[float | None, Field(ge=0, description="Per 100 g")] = None,
+    fat: Annotated[float | None, Field(ge=0, description="Per 100 g")] = None,
+    carbs: Annotated[float | None, Field(ge=0, description="Per 100 g")] = None,
+    serving_g: Annotated[float | None, Field(gt=0)] = None,
+    source: Source | None = None,
+    source_ref: str | None = None,
+    verified: bool | None = None,
+    add_aliases: list[str] | None = None,
+    remove_aliases: list[str] | None = None,
+) -> dict[str, Any]:
+    changes = {
+        "name": name,
+        "brand": brand,
+        "barcode": barcode,
+        "kcal": kcal,
+        "protein": protein,
+        "fat": fat,
+        "carbs": carbs,
+        "serving_g": serving_g,
+        "source": source,
+        "source_ref": source_ref,
+        "verified": verified,
+    }
+    with _connection() as conn:
+        return library.update_food(conn, food_id, changes, add_aliases or (), remove_aliases or ())
+
+
+def find_food(
+    query: Annotated[str | None, Field(description="Food name, brand or alias")] = None,
+    barcode: str | None = None,
+) -> dict[str, Any]:
+    with _connection() as conn:
+        return {"foods": library.find_food(conn, query=query, barcode=barcode)}
+
+
+def log(
+    items: Annotated[list[LogItem], Field(min_length=1)],
+    date: DateArg = None,
+) -> dict[str, Any]:
+    day = _day(date)
+    with _connection() as conn:
+        return diary.log(conn, items, day)
+
+
+def edit_entry(
+    entry_id: int,
+    grams: Annotated[float | None, Field(gt=0, description="New eaten amount")] = None,
+    date: Annotated[
+        str | None, Field(description='Move to this day: YYYY-MM-DD, "today" or "yesterday"')
+    ] = None,
+) -> dict[str, Any]:
+    day = _day(date)
+    with _connection() as conn:
+        return diary.edit_entry(conn, entry_id, grams=grams, day=day)
+
+
+def delete_entry(entry_id: int) -> dict[str, Any]:
+    with _connection() as conn:
+        return diary.delete_entry(conn, entry_id)
+
+
+def get_day(date: DateArg = None) -> dict[str, Any]:
+    day = parse_date(date or "today")
+    with _connection() as conn:
+        return diary.get_day(conn, day)
+
+
+def get_week(
+    end_date: Annotated[
+        str | None,
+        Field(description='Last day: YYYY-MM-DD, "today" or "yesterday" (Kyiv); default today'),
+    ] = None,
+) -> dict[str, Any]:
+    day = parse_date(end_date or "today")
+    with _connection() as conn:
+        return diary.get_week(conn, day)
