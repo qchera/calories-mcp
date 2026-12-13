@@ -7,7 +7,7 @@
 ## Очікуваний результат
 
 - `Dockerfile` (uv multi-stage, `python:3.12.16-slim-trixie`, uv 0.13.14, як у garmin-mcp): користувач `10002:10002`, `ENTRYPOINT ["calories-mcp", "--http"]`, HEALTHCHECK через `urllib` на `/health`, тека `/data` в образі від 10002 з правами 700; секретів в образі немає.
-- `.dockerignore` не пускає в контекст `.env`, `.env.*`, `*.db`, `*.db-wal`, `*.db-shm`, `backups`, `.venv`, `.git`, кеші, `.idea`.
+- `.dockerignore` — список дозволеного: `*`, потім лише `pyproject.toml`, `uv.lock`, `README.md`, `LICENSE`, `src`; усередині `src` виключено кеші, `.env*`, `*.db`, `*.db-*`, `*.sqlite*`. `.env`, база, `backups`, `.venv`, `.git` у контекст не потрапляють.
 - `deploy/docker/compose.yaml`: проєкт `calories-mcp`, власна bridge-мережа `calories-mcp`, сервіси `tailscale` (`hostname: ts-calories-mcp`, `TS_HOSTNAME: calories-mcp`, `--advertise-tags=tag:calories-mcp`) і `calories-mcp` (`read_only`, `tmpfs /tmp`, `cap_drop: ALL`, `no-new-privileges`, user 10002, `TZ: Europe/Kyiv`, `CALORIES_MCP_DB=/data/calories.db`, `CALORIES_MCP_HOST=0.0.0.0`, `CALORIES_MCP_PORT=8000`, bind **теки** `/var/lib/calories-mcp` → `/data` з `create_host_path: false`); в обох `mem_limit: 256m`, `pids_limit`, `restart: unless-stopped`, однаковий блок `logging` (json-file, 10m × 3); `ports:` немає ніде; секрети — лише `env_file` у `/etc/calories-mcp`.
 - `deploy/docker/serve.json` — Funnel на `http://calories-mcp:8000`; `deploy/tailscale-policy-snippet.hujson` — `tag:calories-mcp` у `tagOwners` і `nodeAttrs` funnel, без змін для `tag:realbaza` і `tag:garmin-mcp`.
 - У slim-образі працює `ZoneInfo("Europe/Kyiv")`. Якщо ні — зупинитися й спитати власника (системний `tzdata` чи PyPI `tzdata`).
@@ -17,7 +17,7 @@
 ## Що зроблено
 
 - `Dockerfile`, `.dockerignore`, `deploy/docker/compose.yaml`, `deploy/docker/serve.json`, `deploy/tailscale-policy-snippet.hujson` — підхід і закріплені версії перенесено з `garmin-mcp` (`origin/main`, з блоком `logging` з його PR #4), назви, UID і теки — свої. Код garmin-mcp не імпортується (D3).
-- `tests/test_deploy.py` (20): розбір файлів як тексту, без YAML-парсера — склад сервісів, `TZ`, база під `/data`, секретів у compose немає, однаковий `logging` в обох сервісах, ні `ports:`/`expose:`/`network_mode`/`external:`, `mem_limit`/`pids_limit`/`restart`/`no-new-privileges` в обох, `hostname` сайдкара ≠ жодній назві сервісу, user 10002 і `read_only`, bind теки з `create_host_path: false`, `serve.json`, `USER` і `ENTRYPOINT` у `Dockerfile`, `.dockerignore`.
+- `tests/test_deploy.py` (15): розбір файлів як тексту, без YAML-парсера; назви змінних і значення — з констант коду (`db.DB_ENV`, `remote.*`, `usda.KEY_ENV`, `dates.KYIV`) — склад сервісів, `TZ`, база під `/data`, секретів у compose немає, однаковий `logging` в обох сервісах, ні `ports:`/`expose:`/`network_mode`/`external:`, `mem_limit`/`pids_limit`/`restart`/`no-new-privileges` в обох, `hostname` сайдкара ≠ жодній назві сервісу, user 10002 і `read_only`, bind теки з `create_host_path: false`, `serve.json` (проксі на сервіс compose і його порт, не на сайдкар; ключі `AllowFunnel` = ключі `Web`), `ARG APP_UID`/`APP_GID` у `Dockerfile` = `user:` у compose, `ENTRYPOINT`, HEALTHCHECK на `remote.HEALTH_PATH`, контекст збирання за `.dockerignore`.
 - `docs/deploy/hetzner.md` — runbook: правила, крок 0 з порогами (менше 5 ГБ на `/` або менше 700 МБ `available` — стоп), політика й ключ Tailscale, клон, файли змінних, тека даних, запуск, конектор, перевірки, оновлення, ротація, діагностика, відкат, «після деплою».
 - `docs/DESIGN.md` — підрозділ «Контейнери (B2)»; `CLAUDE.md` — команди `--http`, `calories-mcp-token`, `docker compose` (лише на VPS) і рядок про runbook.
 
@@ -51,6 +51,22 @@
 | Мутації файлів деплою (scratch-копії): `hostname: calories-mcp`, додано `ports:`, без `max-file`, `TZ: UTC`, `create_host_path: true`, bind файла бази, `USER root`, без `*.db` у `.dockerignore`, проксі на `ts-calories-mcp` | кожна — падіння `tests/test_deploy.py` | 9 з 9: по 1 failed | так |
 | `uv run pytest` | усе зелене | 457 passed (було 437, +20 у `test_deploy.py`) | так |
 | `uv run ruff check .`, `uv run ruff format --check .` | чисто | чисто | так |
+
+### Чистка без зміни поведінки (13.12.2026)
+
+`.dockerignore` → список дозволеного; `ARG APP_UID=10002`/`APP_GID` у `Dockerfile` (10002 записано в ньому один раз; `user: "10002:10002"` у compose лишається навмисно, як у garmin-mcp); у compose прибрано `driver: bridge` (типовий драйвер), мережа `calories-mcp` лишилася; кожне «чому» в коментарях — один раз, деінде посилання; тести — на константах коду, з одним розбором `environment:`.
+
+| Перевірка | Очікувано | Фактично | Збіг |
+| --- | --- | --- | --- |
+| `uv run pytest` | усе зелене | 452 passed (`test_deploy.py`: 20 → 15, параметризований тест `.dockerignore` на 6 випадків став одним) | так |
+| `uv run ruff check .`, `uv run ruff format --check .` | чисто | чисто | так |
+| Мутації: проксі `serve.json` на `:8001`, проксі на `ts-calories-mcp`, `ports:` у `calories-mcp`, без `!src`, без `**/*.db` у `.dockerignore` | кожна — падіння | 5 з 5: по 1 failed; файли відновлено, 15 passed | так |
+| `docker build` з новим `.dockerignore` | успішно | успішно; у `/app/.venv/.../site-packages/calories_mcp` є пакет і обидві міграції; `Config.User` = `10002:10002`, `ENV` як раніше | так |
+| Вміст контексту (`COPY . /ctx` у тимчасовому образі) | лише дозволене | `LICENSE`, `README.md`, `pyproject.toml`, `uv.lock`, 15 `.py` і 2 `.sql` у `src`; `__pycache__` немає | так |
+| `ZoneInfo('Europe/Kyiv')` та `import calories_mcp.remote` в образі; `id` | `ok`; uid 10002 | `ok`; `uid=10002(calories) gid=10002(calories)` | так |
+| `docker compose config` (scratch-копія, порожні `env_file`) до і після | однаково | `config --quiet` OK; різниця лише в рядку `driver: bridge` у мережі | так |
+| `CALORIES_MCP_PORT: 8000` без лапок | Compose приймає | `config --quiet` OK, у результаті `"8000"`; лапки лишено для читабельності, тест перевіряє значення, а не лапки | так |
+| Тимчасові образи | прибрано | `calories-b2-test:local`, `calories-b2-ctx:local` видалено | — |
 
 Не перевірялося локально: вхід вузла в tailnet і сам Funnel (немає ключа Tailscale), запити до Open Food Facts і USDA з IP Hetzner, доступ хоста до IP контейнера (Docker Desktop тримає bridge у віртуальній машині), збирання під x86.
 

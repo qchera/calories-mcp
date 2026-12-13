@@ -1,23 +1,27 @@
 """Checks of the Docker deploy files (B2), as plain text: no YAML parser is installed, and none is
-added for this (CLAUDE.md: ask before adding a dependency)."""
+added for this (CLAUDE.md: ask before adding a dependency). The reasons behind each setting are
+in the comments of deploy/docker/compose.yaml and in docs/deploy/hetzner.md."""
 
+import functools
 import json
 import re
 import textwrap
-from pathlib import Path
+from fnmatch import fnmatch
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 import pytest
 
+from calories_mcp import dates, db, remote, usda
+
 ROOT = Path(__file__).parent.parent
 COMPOSE = ROOT / "deploy" / "docker" / "compose.yaml"
-SERVE = ROOT / "deploy" / "docker" / "serve.json"
-DOCKERFILE = ROOT / "Dockerfile"
-DOCKERIGNORE = ROOT / ".dockerignore"
-SERVICES = ["tailscale", "calories-mcp"]
-
-
-def compose() -> str:
-    return COMPOSE.read_text()
+COMPOSE_TEXT = COMPOSE.read_text()
+SERVE = json.loads((ROOT / "deploy" / "docker" / "serve.json").read_text())
+DOCKERFILE = (ROOT / "Dockerfile").read_text()
+DOCKERIGNORE = (ROOT / ".dockerignore").read_text()
+SERVER, SIDECAR = "calories-mcp", "tailscale"
+SERVICES = [SIDECAR, SERVER]
 
 
 def service_names(text: str) -> list[str]:
@@ -27,9 +31,10 @@ def service_names(text: str) -> list[str]:
     return re.findall(r"^  ([A-Za-z0-9_.-]+):\s*$", match.group(1), re.MULTILINE)
 
 
-def service_block(text: str, name: str) -> str:
+def service_block(name: str) -> str:
     """The lines of one service under `services:`, up to the next service or top-level key."""
-    match = re.search(rf"^  {re.escape(name)}:\n((?:    .*\n|\s*\n)*)", text, re.MULTILINE)
+    pattern = rf"^  {re.escape(name)}:\n((?:    .*\n|\s*\n)*)"
+    match = re.search(pattern, COMPOSE_TEXT, re.MULTILINE)
     assert match, f"no service {name!r} in {COMPOSE}"
     return match.group(1)
 
@@ -41,9 +46,23 @@ def key_block(service: str, key: str) -> str:
     return match.group(1)
 
 
+def block_lines(block: str) -> list[str]:
+    """A key block, dedented, without blank and comment lines."""
+    lines = textwrap.dedent(block).splitlines()
+    return [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
+
+
 def scalar(service: str, key: str) -> str | None:
     match = re.search(rf"^    {re.escape(key)}: *\"?([^\"\n]*?)\"?\s*$", service, re.MULTILINE)
     return match.group(1) if match else None
+
+
+@functools.cache
+def env(service: str) -> dict[str, str]:
+    """A service's `environment:` mapping, with the values unquoted."""
+    lines = block_lines(key_block(service_block(service), "environment"))
+    pairs = (line.split(":", 1) for line in lines)
+    return {key.strip(): value.strip().strip('"') for key, value in pairs}
 
 
 def without_comments(text: str) -> str:
@@ -51,59 +70,51 @@ def without_comments(text: str) -> str:
 
 
 def test_the_services_are_the_sidecar_and_the_server():
-    assert service_names(compose()) == SERVICES
+    assert service_names(COMPOSE_TEXT) == SERVICES
 
 
 def test_calories_mcp_runs_in_the_owners_time_zone():
-    """The code computes "today" in Europe/Kyiv itself (dates.KYIV); TZ keeps the container's
-    own clock in agreement. garmin-mcp without TZ showed the night before last at 01:30 Kyiv."""
-    env = key_block(service_block(compose(), "calories-mcp"), "environment")
-
-    assert re.search(r"^      TZ: \"?Europe/Kyiv\"?\s*$", env, re.MULTILINE), env
+    """TZ agrees with dates.KYIV (garmin-mcp without TZ showed the wrong day at 01:30 Kyiv)."""
+    assert env(SERVER)["TZ"] == str(dates.KYIV)
 
 
-def test_the_database_is_under_data():
-    env = key_block(service_block(compose(), "calories-mcp"), "environment")
+def test_the_server_listens_in_its_container_and_keeps_the_database_under_data():
+    server = env(SERVER)
+    database = PurePosixPath(server[db.DB_ENV])
 
-    assert re.search(r"^      CALORIES_MCP_DB: \"?/data/[^/\s\"]+\.db\"?\s*$", env, re.MULTILINE), (
-        env
-    )
-    assert re.search(r"^      CALORIES_MCP_HOST: \"?0\.0\.0\.0\"?\s*$", env, re.MULTILINE), env
-    assert re.search(r"^      CALORIES_MCP_PORT: \"8000\"\s*$", env, re.MULTILINE), env
+    assert database.parent == PurePosixPath("/data")
+    assert database.suffix == ".db"
+    assert server[remote.HOST_ENV] == "0.0.0.0"
+    # Quoted in compose.yaml for readability only: compose also accepts a bare number here.
+    assert server[remote.PORT_ENV] == str(remote.DEFAULT_PORT)
 
 
 def test_no_secret_values_in_compose():
-    """Secrets come only from the env_file under /etc/calories-mcp, written by the owner."""
-    text = without_comments(compose())
+    """Secrets come only from the env_files under /etc/calories-mcp; see compose.yaml."""
+    text = without_comments(COMPOSE_TEXT)
 
-    for name in ("CALORIES_MCP_TOKEN", "USDA_FDC_API_KEY", "TS_AUTHKEY"):
+    for name in (remote.TOKEN_ENV, usda.KEY_ENV, "TS_AUTHKEY"):
         assert name not in text, name
-    server = service_block(compose(), "calories-mcp")
-    assert key_block(server, "env_file").strip() == "- /etc/calories-mcp/env"
-    sidecar = service_block(compose(), "tailscale")
-    assert key_block(sidecar, "env_file").strip() == "- /etc/calories-mcp/tailscale.env"
+    assert block_lines(key_block(service_block(SERVER), "env_file")) == ["- /etc/calories-mcp/env"]
+    assert block_lines(key_block(service_block(SIDECAR), "env_file")) == [
+        "- /etc/calories-mcp/tailscale.env"
+    ]
 
 
 @pytest.mark.parametrize("name", SERVICES)
 def test_service_logs_are_capped(name):
-    """Docker's default json-file driver has no size limit, and internet scanners hit the
-    Funnel URL every day (each request is a 401 line in calories-mcp's log), so on a VPS that
-    also runs the production site the logs would grow without bound. 3 files x 10 MB caps
-    each container at ~30 MB. The block is the same in every service."""
-    logging = key_block(service_block(compose(), name), "logging")
-
-    assert textwrap.dedent(logging).strip().splitlines() == [
+    """3 x 10 MB per container, the same block in both; why: compose.yaml (`logging`)."""
+    assert block_lines(key_block(service_block(name), "logging")) == [
         "driver: json-file",
         "options:",
         '  max-size: "10m"',
         '  max-file: "3"',
-    ], logging
+    ]
 
 
 def test_nothing_is_published():
-    """Docker bypasses ufw for published ports: any `ports:` would open it to the internet.
-    The only way in is Tailscale Funnel."""
-    text = without_comments(compose())
+    """Docker bypasses ufw for published ports: any `ports:` would open it to the internet."""
+    text = without_comments(COMPOSE_TEXT)
 
     assert not re.search(r"^\s*(ports|expose):", text, re.MULTILINE)
     assert "network_mode" not in text
@@ -113,72 +124,122 @@ def test_nothing_is_published():
 @pytest.mark.parametrize("name", SERVICES)
 def test_every_service_has_a_memory_limit_and_restarts(name):
     """The VPS also runs the site and garmin-mcp: each container is capped at 256 MB."""
-    service = service_block(compose(), name)
+    service = service_block(name)
 
     assert scalar(service, "mem_limit") == "256m"
     assert scalar(service, "pids_limit")
     assert scalar(service, "restart") == "unless-stopped"
-    assert key_block(service, "security_opt").strip() == "- no-new-privileges:true"
+    assert block_lines(key_block(service, "security_opt")) == ["- no-new-privileges:true"]
 
 
 def test_the_sidecar_hostname_differs_from_every_service_name():
-    """Docker maps a container's own hostname to its own IP in /etc/hosts: with
-    `hostname: calories-mcp`, serve.json's http://calories-mcp:8000 would dial the sidecar
-    itself and Funnel would answer 502 (garmin-mcp hit this on 12.12.2026)."""
-    text = compose()
-    sidecar = service_block(text, "tailscale")
-    hostname = scalar(sidecar, "hostname")
+    """Otherwise serve.json's proxy dials the sidecar itself (502); why: compose.yaml."""
+    hostname = scalar(service_block(SIDECAR), "hostname")
 
     assert hostname, "the sidecar has no hostname:"
-    assert hostname not in service_names(text)
-    env = key_block(sidecar, "environment")
-    assert re.search(r"^      TS_HOSTNAME: \"?calories-mcp\"?\s*$", env, re.MULTILINE), env
-    assert re.search(r"--advertise-tags=tag:calories-mcp\b", env), env
+    assert hostname not in service_names(COMPOSE_TEXT)
+    assert env(SIDECAR)["TS_HOSTNAME"] == "calories-mcp"
+    assert re.search(r"--advertise-tags=tag:calories-mcp\b", env(SIDECAR)["TS_EXTRA_ARGS"])
 
 
 def test_calories_mcp_is_unprivileged_and_read_only():
-    service = service_block(compose(), "calories-mcp")
+    service = service_block(SERVER)
 
     assert scalar(service, "user") == "10002:10002"
     assert scalar(service, "read_only") == "true"
-    assert key_block(service, "tmpfs").strip() == "- /tmp"
-    assert key_block(service, "cap_drop").strip() == "- ALL"
+    assert block_lines(key_block(service, "tmpfs")) == ["- /tmp"]
+    assert block_lines(key_block(service, "cap_drop")) == ["- ALL"]
 
 
 def test_data_is_a_bound_directory_that_docker_does_not_create():
-    """The bind is the directory, not the db file: SQLite in WAL mode creates calories.db-wal
-    and calories.db-shm next to the database. `create_host_path: false`: a dir Docker created
-    would belong to root, and the server (10002) could not write to it."""
-    volumes = key_block(service_block(compose(), "calories-mcp"), "volumes")
-
-    assert re.search(r"^      - type: bind\s*$", volumes, re.MULTILINE), volumes
-    assert re.search(r"^        source: /var/lib/calories-mcp\s*$", volumes, re.MULTILINE), volumes
-    assert re.search(r"^        target: /data\s*$", volumes, re.MULTILINE), volumes
-    assert re.search(r"^          create_host_path: false\s*$", volumes, re.MULTILINE), volumes
+    """The directory (SQLite's WAL files), never created by Docker as root; why: compose.yaml."""
+    assert block_lines(key_block(service_block(SERVER), "volumes")) == [
+        "- type: bind",
+        "  source: /var/lib/calories-mcp",
+        "  target: /data",
+        "  bind:",
+        "    create_host_path: false",
+    ]
 
 
 def test_serve_json_funnels_to_the_server():
-    serve = json.loads(SERVE.read_text())
-    domain = "${TS_CERT_DOMAIN}:443"
+    """The proxy targets the server by compose service name and port, never the sidecar."""
+    (site,) = SERVE["Web"].values()
+    proxy = urlsplit(site["Handlers"]["/"]["Proxy"])
 
-    assert serve["TCP"] == {"443": {"HTTPS": True}}
-    assert serve["Web"][domain]["Handlers"] == {"/": {"Proxy": "http://calories-mcp:8000"}}
-    assert serve["AllowFunnel"] == {domain: True}
-
-
-def test_dockerfile_runs_the_http_server_as_10002():
-    text = DOCKERFILE.read_text()
-
-    assert re.search(r"^USER 10002:10002\s*$", text, re.MULTILINE)
-    assert re.search(r'^ENTRYPOINT \["calories-mcp", "--http"\]\s*$', text, re.MULTILINE)
-    assert re.search(r"install -d -o 10002 -g 10002 -m 700 /data\b", text)
-    assert re.search(r"^HEALTHCHECK .*", text, re.MULTILINE)
-    assert "/health" in text
+    assert proxy.scheme == "http"
+    assert proxy.hostname in service_names(COMPOSE_TEXT)
+    assert proxy.hostname not in (SIDECAR, scalar(service_block(SIDECAR), "hostname"))
+    assert proxy.port == int(env(SERVER)[remote.PORT_ENV]) == remote.DEFAULT_PORT
+    assert SERVE["AllowFunnel"] == dict.fromkeys(SERVE["Web"], True)
+    assert SERVE["TCP"] == {"443": {"HTTPS": True}}
 
 
-@pytest.mark.parametrize("pattern", [".env", ".env.*", "*.db", "*.db-wal", "*.db-shm", "backups"])
-def test_dockerignore_keeps_secrets_and_the_diary_out_of_the_build(pattern):
-    lines = [line.strip() for line in DOCKERIGNORE.read_text().splitlines()]
+def test_dockerfile_runs_the_http_server_as_the_compose_user():
+    """compose.yaml repeats the Dockerfile's APP_UID:APP_GID in `user:` on purpose."""
+    uid = re.search(r"^ARG APP_UID=(\d+)\s*$", DOCKERFILE, re.MULTILINE)
+    gid = re.search(r"^ARG APP_GID=(\d+)\s*$", DOCKERFILE, re.MULTILINE)
 
-    assert pattern in lines
-    assert not any(line.startswith("!") for line in lines)  # no re-includes
+    assert uid and gid
+    assert scalar(service_block(SERVER), "user") == f"{uid.group(1)}:{gid.group(1)}"
+    assert re.search(r"^USER \$\{APP_UID\}:\$\{APP_GID\}\s*$", DOCKERFILE, re.MULTILINE)
+    assert re.search(r"groupadd --system --gid \$\{APP_GID\} ", DOCKERFILE)
+    assert re.search(r"useradd --system --uid \$\{APP_UID\} --gid \$\{APP_GID\} ", DOCKERFILE)
+    assert re.search(r"install -d -o \$\{APP_UID\} -g \$\{APP_GID\} -m 700 /data\b", DOCKERFILE)
+    assert re.search(r'^ENTRYPOINT \["calories-mcp", "--http"\]\s*$', DOCKERFILE, re.MULTILINE)
+    health = rf"^HEALTHCHECK[\s\S]*?{re.escape(remote.HEALTH_PATH)}"
+    assert re.search(health, DOCKERFILE, re.MULTILINE)
+
+
+DOCKERIGNORE_RULES = [
+    line.strip() for line in DOCKERIGNORE.splitlines() if line.strip() and not line.startswith("#")
+]
+
+
+def in_build_context(path: str) -> bool:
+    """.dockerignore semantics: the last matching rule wins, and a rule that matches a directory
+    matches everything under it."""
+    parts = path.split("/")
+    included = True
+    for rule in DOCKERIGNORE_RULES:
+        pattern = rule.removeprefix("!")
+        if any(fnmatch("/".join(parts[:i]), pattern) for i in range(1, len(parts) + 1)):
+            included = rule.startswith("!")
+    return included
+
+
+def test_the_build_context_is_an_allowlist_of_what_the_image_needs():
+    """Everything is excluded, then only the Dockerfile's inputs come back; secrets, the diary
+    and caches stay out, inside src/ too."""
+    assert DOCKERIGNORE_RULES[0] == "*"
+    assert [rule for rule in DOCKERIGNORE_RULES if rule.startswith("!")] == [
+        "!pyproject.toml",
+        "!uv.lock",
+        "!README.md",
+        "!LICENSE",
+        "!src",
+    ]
+    for path in (
+        "pyproject.toml",
+        "uv.lock",
+        "README.md",
+        "LICENSE",
+        "src/calories_mcp/db.py",
+        "src/calories_mcp/migrations/0001_init.sql",
+    ):
+        assert in_build_context(path), path
+    for path in (
+        ".env",
+        ".env.local",
+        "calories.db",
+        "calories.db-wal",
+        "backups/calories.db",
+        "tests/test_deploy.py",
+        ".git/config",
+        ".venv/bin/python",
+        "src/calories_mcp/__pycache__/db.cpython-312.pyc",
+        "src/calories.db",
+        "src/calories_mcp/calories.db-shm",
+        "src/.env",
+    ):
+        assert not in_build_context(path), path

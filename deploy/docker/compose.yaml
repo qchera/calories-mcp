@@ -56,7 +56,8 @@ services:
     security_opt:
       - no-new-privileges:true
     # The default json-file driver has no size limit, and internet scanners hit the Funnel URL
-    # daily: cap each container's logs at 3 x 10 MB (~30 MB). A change here takes effect when
+    # daily (each request is a 401 line in calories-mcp's log): cap each container's logs at
+    # 3 x 10 MB (~30 MB). The same block is in both services. A change here takes effect when
     # the container is recreated (`up -d` does that when this config changes).
     logging:
       driver: json-file
@@ -100,8 +101,7 @@ services:
         target: /data
         bind:
           create_host_path: false
-    # Every scanner request is a 401 line here: cap the logs at 3 x 10 MB (~30 MB), as for
-    # `tailscale` above.
+    # Log cap: see `tailscale` above.
     logging:
       driver: json-file
       options:
@@ -112,8 +112,7 @@ services:
     restart: unless-stopped
 
 networks:
-  calories-mcp:
-    driver: bridge
+  calories-mcp: # the default bridge driver
 
 volumes:
   tailscale-state:

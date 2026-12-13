@@ -1,6 +1,6 @@
 # calories-mcp HTTP server image (stage B on the Hetzner VPS, D4). Runbook: docs/deploy/hetzner.md.
-# No secrets in the image: CALORIES_MCP_TOKEN and USDA_FDC_API_KEY come from an env_file at run
-# time; the SQLite database lives in the /data directory, bind-mounted from the host.
+# No secrets in the image (they come from an env_file at run time, see deploy/docker/compose.yaml);
+# the SQLite database lives in the /data directory, bind-mounted from the host.
 #
 # Pattern: uv's multi-stage Docker guide (https://docs.astral.sh/uv/guides/integration/docker/),
 # non-editable install, only the venv is copied into the runtime stage, no uv at run time.
@@ -30,13 +30,15 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 
 FROM ${PYTHON_IMAGE}
-# UID/GID 10002, not garmin-mcp's 10001: the two projects' processes cannot read each other's
-# files on the shared host. /data is a directory (not the db file): SQLite in WAL mode creates
-# calories.db-wal and calories.db-shm next to the database, so the whole directory is writable.
-RUN groupadd --system --gid 10002 calories \
-    && useradd --system --uid 10002 --gid 10002 --no-create-home --home-dir /nonexistent \
+# Not garmin-mcp's 10001: the two projects' processes cannot read each other's
+# files on the shared host. compose.yaml repeats it in `user:` on purpose.
+ARG APP_UID=10002
+ARG APP_GID=10002
+# /data is a directory, not the db file (WAL; see the volume in compose.yaml).
+RUN groupadd --system --gid ${APP_GID} calories \
+    && useradd --system --uid ${APP_UID} --gid ${APP_GID} --no-create-home --home-dir /nonexistent \
        --shell /usr/sbin/nologin calories \
-    && install -d -o 10002 -g 10002 -m 700 /data
+    && install -d -o ${APP_UID} -g ${APP_GID} -m 700 /data
 
 COPY --from=builder /app/.venv /app/.venv
 
@@ -47,7 +49,7 @@ ENV PATH=/app/.venv/bin:$PATH \
     CALORIES_MCP_HOST=127.0.0.1 \
     CALORIES_MCP_PORT=8000
 
-USER 10002:10002
+USER ${APP_UID}:${APP_GID}
 
 # /health needs no token and returns no data. Python, because the slim image has no curl.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
