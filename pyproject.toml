@@ -15,6 +15,7 @@ dependencies = [
 calories-mcp = "calories_mcp.server:main"
 calories-mcp-token = "calories_mcp.remote:token_main"
 calories-mcp-backup = "calories_mcp.backup:main"
+calories-mcp-bot = "calories_mcp.bot:main"
 
 [dependency-groups]
 dev = [

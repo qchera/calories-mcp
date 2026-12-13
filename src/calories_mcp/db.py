@@ -59,6 +59,16 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def connect_readonly(path: Path) -> sqlite3.Connection:
+    """Open an existing database read-only (`mode=ro`): no directory, migration or WAL switch,
+    and no write can succeed. Rows come back as `sqlite3.Row`; a lock is waited for up to
+    `BUSY_TIMEOUT_S`."""
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_S)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def _use_wal(conn: sqlite3.Connection) -> None:
     """Switch the journal to WAL, retrying while another connection holds the write lock.
 

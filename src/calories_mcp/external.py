@@ -27,14 +27,17 @@ UNAVAILABLE = "{service} is unavailable ({reason}); " + ADVICE
 
 
 def http_client(
-    base_url: str, transport: httpx2.BaseTransport | None, headers: dict[str, str] | None = None
+    base_url: str,
+    transport: httpx2.BaseTransport | None,
+    headers: dict[str, str] | None = None,
+    timeout: float | httpx2.Timeout = TIMEOUT_S,
 ) -> httpx2.Client:
-    """An HTTP client with the generic User-Agent and the timeout; `transport` is for tests
-    (`httpx2.MockTransport`), None means the network."""
+    """An HTTP client with the generic User-Agent and the timeout (`TIMEOUT_S` unless given);
+    `transport` is for tests (`httpx2.MockTransport`), None means the network."""
     return httpx2.Client(
         base_url=base_url,
         headers={"User-Agent": USER_AGENT, **(headers or {})},
-        timeout=TIMEOUT_S,
+        timeout=timeout,
         transport=transport,
     )
 

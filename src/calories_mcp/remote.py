@@ -37,6 +37,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
+from calories_mcp.errors import ConfigError
 from calories_mcp.server import build_server
 
 TOKEN_ENV = "CALORIES_MCP_TOKEN"
@@ -47,10 +48,6 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 MCP_PATH = "/mcp"
 HEALTH_PATH = "/health"
-
-
-class ConfigError(Exception):
-    """HTTP mode cannot start; the message names the env var, never its value."""
 
 
 def load_token() -> str:
