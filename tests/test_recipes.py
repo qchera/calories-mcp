@@ -249,6 +249,27 @@ def test_edit_portions_rescales_a_portions_entry(conn, pasta):
     assert db_entry(conn, entry["id"])["kcal"] == pytest.approx(POT["kcal"] / 2)
 
 
+@pytest.mark.parametrize("portions", [0.25, 0.75, 1.25])
+def test_quarter_portions_are_shown_to_two_decimals(conn, pasta, portions):
+    """round(0.25, 1) is 0.2: portions on output keep two decimals, nutrients one."""
+    entry = log(conn, {"recipe_id": pasta["id"], "portions": portions})["logged"][0]
+
+    assert entry["portions"] == portions
+    assert diary.get_day(conn, TODAY)["entries"][0]["portions"] == portions
+    edited = diary.edit_entry(conn, entry["id"], portions=portions + 0.5, now=NOW)["entry"]
+    assert edited["portions"] == portions + 0.5
+
+
+def test_recipe_portions_are_shown_to_two_decimals(conn, capellini):
+    recipe = recipes.save_recipe(
+        conn, name="Капеліні", items=items((capellini, 225)), portions=2.25
+    )
+
+    assert recipe["portions"] == 2.25
+    assert recipes.find_recipe(conn, "капеліні")[0]["portions"] == 2.25
+    assert recipe["per_portion"]["kcal"] == 359.0
+
+
 def test_edit_grams_on_a_portions_entry_and_portions_on_a_grams_entry_are_errors(conn, pasta):
     by_portions = log(conn, {"recipe_id": pasta["id"], "portions": 0.5})["logged"][0]
     by_grams = log(conn, {"recipe_id": pasta["id"], "grams": 300})["logged"][0]

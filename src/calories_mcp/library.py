@@ -31,6 +31,11 @@ def round1(value: float | None) -> float | None:
     return None if value is None else round(value, 1)
 
 
+def round_portions(value: float | None) -> float | None:
+    """Portions for output: two decimals, so a quarter portion shows as 0.25, not 0.2."""
+    return None if value is None else round(value, 2)
+
+
 def macros(row: sqlite3.Row) -> Nutrients:
     """The `MACROS` columns of a food, ingredient or entry row."""
     return {field: row[field] for field in MACROS}

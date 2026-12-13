@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from calories_mcp.dates import KYIV, diary_stamp, now_kyiv, today
 from calories_mcp.errors import CaloriesError
-from calories_mcp.library import MACROS, food_row, macros, round1, scaled
+from calories_mcp.library import MACROS, food_row, macros, round1, round_portions, scaled
 from calories_mcp.recipes import recipe_row, recipe_totals
 
 WEEK_DAYS = 7
@@ -80,7 +80,7 @@ def _entry_out(row: sqlite3.Row) -> dict[str, Any]:
         **{field: round1(row[field]) for field in MACROS},
     }
     if row["portions"] is not None:
-        out["portions"] = round1(row["portions"])
+        out["portions"] = round_portions(row["portions"])
     return out
 
 

@@ -21,6 +21,7 @@ from calories_mcp.library import (
     food_row,
     macros,
     round1,
+    round_portions,
     scaled,
     words_condition,
 )
@@ -93,7 +94,7 @@ def _recipe_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "name": row["name"],
-        "portions": round1(portions),
+        "portions": round_portions(portions),
         "cooked_weight_g": round1(cooked),
         "items": [
             {
