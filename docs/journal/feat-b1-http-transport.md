@@ -66,3 +66,6 @@
 | # | Раунд | Зауваження | Тест | Статус |
 | --- | --- | --- | --- | --- |
 | 1 | 1, `high` | `load_token` перевіряв лише довжину: токен з пробілом по краях (`CALORIES_MCP_TOKEN=<43 символи> ` в env_file), з не-ASCII (типографські лапки, кирилиця) чи з пробілом усередині запускав сервер, а потім кожен запит до `/mcp` отримував 401 без пояснення (h11 обрізає пробіли по краях значення заголовка; не-ASCII в заголовку не надіслати). Тепер токен обрізається (як `USDA_FDC_API_KEY`, D11), а символи поза `!`..`~` — `ConfigError`, вихід 2 | `test_load_token_strips_whitespace_at_both_ends` (4), `test_a_padded_token_still_lets_the_stripped_token_through`, `test_the_length_check_applies_to_the_stripped_token`, `test_load_token_refuses_a_token_that_is_not_printable_ascii` (5), `test_startup_refuses_a_token_that_is_not_printable_ascii` (5); на старому коді впали всі 16 | виправлено |
+| — | 2, `medium` | Нових зауважень немає | — | чисто |
+
+`/simplify` перед рев'ю: 9 спрощень застосовано (коміт `refactor(http): …`), поведінка без змін; заміну власного `BearerAuth` на `token_verifier` SDK не взято — змінила б тіло 401 і 404 на невідомих шляхах, потребує фіктивного `issuer_url` і розвела б calories-mcp з garmin-mcp.
