@@ -169,22 +169,25 @@ def payload(result: CallToolResult) -> dict:
     return result.structured_content
 
 
+def save_food_args(
+    name: str, kcal: float, protein: float | None, fat: float, carbs: float, **extra
+) -> dict:
+    """`save_food` arguments for a label food; `extra` adds optional ones (aliases, ...)."""
+    return {
+        "name": name,
+        "kcal": kcal,
+        "protein": protein,
+        "fat": fat,
+        "carbs": carbs,
+        "source": "label",
+        **extra,
+    }
+
+
 def test_save_find_log_and_get_day_end_to_end():
     mcp = server.build_server()
     saved = payload(
-        call(
-            mcp,
-            "save_food",
-            {
-                "name": "гранола axa",
-                "kcal": 437,
-                "protein": 9.5,
-                "fat": 18,
-                "carbs": 58,
-                "source": "label",
-                "aliases": ["Гранола"],
-            },
-        )
+        call(mcp, "save_food", save_food_args("гранола axa", 437, 9.5, 18, 58, aliases=["Гранола"]))
     )
 
     found, logged, day = call_many(
@@ -206,20 +209,7 @@ def test_save_find_log_and_get_day_end_to_end():
 
 def test_edit_delete_and_week_end_to_end():
     mcp = server.build_server()
-    food = payload(
-        call(
-            mcp,
-            "save_food",
-            {
-                "name": "йогурт",
-                "kcal": 60,
-                "protein": None,
-                "fat": 2,
-                "carbs": 6,
-                "source": "label",
-            },
-        )
-    )
+    food = payload(call(mcp, "save_food", save_food_args("йогурт", 60, None, 2, 6)))
     entry = payload(call(mcp, "log", {"items": [{"food_id": food["id"], "grams": 100}]}))["logged"][
         0
     ]
@@ -255,10 +245,24 @@ def test_edit_delete_and_week_end_to_end():
         ("get_day", {"date": "2026-02-30"}, "Invalid date"),
         ("delete_entry", {"entry_id": 5}, "No diary entry with id 5"),
         ("find_food", {}, "Give a query"),
+        (
+            "save_recipe",
+            {"name": "Борщ", "items": [{"food_id": 99, "grams": 1}], "portions": 1},
+            "No food with id 99",
+        ),
+        ("save_recipe", {"name": "Борщ", "items": [{"food_id": 1, "grams": 1}]}, "Give portions"),
+        ("update_recipe", {"recipe_id": 5, "portions": 2}, "No recipe with id 5"),
+        ("log", {"items": [{"recipe_id": 5, "portions": 1}]}, "No recipe with id 5"),
+        ("log", {"items": [{"recipe_id": 5, "servings": 1}]}, "servings are for a food"),
+        ("log", {"items": [{"food_id": 1, "recipe_id": 5, "grams": 1}]}, "exactly one of food_id"),
     ],
 )
 def test_domain_errors_reach_the_model(name, arguments, message):
-    result = call(server.build_server(), name, arguments)
+    """Food 1 exists, so a recipe error is about the recipe, not a missing ingredient."""
+    mcp = server.build_server()
+    payload(call(mcp, "save_food", save_food_args("Капеліні", 359, 12.5, 2, 71)))
+
+    result = call(mcp, name, arguments)
 
     assert result.is_error
     assert message in result_text(result)
@@ -269,17 +273,6 @@ def test_invalid_arguments_are_a_tool_error():
 
     assert result.is_error
     assert "exactly one of grams or servings" in result_text(result)
-
-
-def save_food_args(name: str, kcal: float, protein: float, fat: float, carbs: float) -> dict:
-    return {
-        "name": name,
-        "kcal": kcal,
-        "protein": protein,
-        "fat": fat,
-        "carbs": carbs,
-        "source": "label",
-    }
 
 
 def test_recipe_save_find_log_update_end_to_end():
@@ -319,31 +312,6 @@ def test_recipe_save_find_log_update_end_to_end():
     assert payload(by_grams)["logged"][0]["kcal"] == 526
     assert payload(edited)["entry"]["kcal"] == 1183.5
     assert payload(edited)["day"]["totals"]["kcal"] == 1183.5 + 526
-
-
-@pytest.mark.parametrize(
-    ("name", "arguments", "message"),
-    [
-        (
-            "save_recipe",
-            {"name": "Борщ", "items": [{"food_id": 99, "grams": 1}], "portions": 1},
-            "No food with id 99",
-        ),
-        ("save_recipe", {"name": "Борщ", "items": [{"food_id": 1, "grams": 1}]}, "Give portions"),
-        ("update_recipe", {"recipe_id": 5, "portions": 2}, "No recipe with id 5"),
-        ("log", {"items": [{"recipe_id": 5, "portions": 1}]}, "No recipe with id 5"),
-        ("log", {"items": [{"recipe_id": 5, "servings": 1}]}, "servings are for a food"),
-        ("log", {"items": [{"food_id": 1, "recipe_id": 5, "grams": 1}]}, "exactly one of food_id"),
-    ],
-)
-def test_recipe_errors_reach_the_model(name, arguments, message):
-    mcp = server.build_server()
-    payload(call(mcp, "save_food", save_food_args("Капеліні", 359, 12.5, 2, 71)))
-
-    result = call(mcp, name, arguments)
-
-    assert result.is_error
-    assert message in result_text(result)
 
 
 def test_duplicate_recipe_name_reaches_the_model():

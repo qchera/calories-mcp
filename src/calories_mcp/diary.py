@@ -15,20 +15,10 @@ from pydantic import BaseModel, Field, model_validator
 
 from calories_mcp.dates import KYIV, diary_stamp, now_kyiv, today
 from calories_mcp.errors import CaloriesError
-from calories_mcp.library import MACROS, food_row, round1, scale
-from calories_mcp.recipes import recipe_row, recipe_totals, scaled
+from calories_mcp.library import MACROS, food_row, macros, round1, scaled
+from calories_mcp.recipes import recipe_row, recipe_totals
 
 WEEK_DAYS = 7
-ENTRY_COLUMNS = (
-    "eaten_on",
-    "eaten_at",
-    "food_id",
-    "recipe_id",
-    "grams",
-    "portions",
-    "name_snapshot",
-    *MACROS,
-)
 
 
 class LogItem(BaseModel):
@@ -101,9 +91,9 @@ def _get_entry(conn: sqlite3.Connection, entry_id: int) -> sqlite3.Row:
     return row
 
 
-def _entry_values(conn: sqlite3.Connection, item: LogItem) -> tuple:
-    """`ENTRY_COLUMNS` after the two dates, for one item: ids, amount, name and the
-    nutrient snapshot of the eaten amount."""
+def _entry_values(conn: sqlite3.Connection, item: LogItem) -> dict[str, Any]:
+    """The `entries` columns of one item besides the dates, by name: its id, amount, name and
+    the nutrient snapshot of the eaten amount (a column left out is NULL)."""
     if item.food_id is not None:
         food = food_row(conn, item.food_id)
         grams = item.grams
@@ -113,8 +103,12 @@ def _entry_values(conn: sqlite3.Connection, item: LogItem) -> tuple:
                     f'Food {food["id"]} "{food["name"]}" has no serving_g: log it in grams'
                 )
             grams = item.servings * food["serving_g"]
-        nutrients = tuple(scale(food[field], grams) for field in MACROS)
-        return (food["id"], None, grams, None, food["name"], *nutrients)
+        return {
+            "food_id": food["id"],
+            "grams": grams,
+            "name_snapshot": food["name"],
+            **scaled(macros(food), grams / 100),
+        }
     recipe = recipe_row(conn, item.recipe_id)
     label = f'Recipe {recipe["id"]} "{recipe["name"]}"'
     if item.portions is not None:
@@ -131,15 +125,13 @@ def _entry_values(conn: sqlite3.Connection, item: LogItem) -> tuple:
                 "with update_recipe"
             )
         factor = item.grams / recipe["cooked_weight_g"]
-    nutrients = scaled(recipe_totals(conn, recipe["id"]), factor)
-    return (
-        None,
-        recipe["id"],
-        item.grams,
-        item.portions,
-        recipe["name"],
-        *(nutrients[field] for field in MACROS),
-    )
+    return {
+        "recipe_id": recipe["id"],
+        "grams": item.grams,
+        "portions": item.portions,
+        "name_snapshot": recipe["name"],
+        **scaled(recipe_totals(conn, recipe["id"]), factor),
+    }
 
 
 def log(
@@ -157,12 +149,14 @@ def log(
         raise CaloriesError("Nothing to log: give at least one item")
     now = now or now_kyiv()
     eaten_on, eaten_at = _stamp(day, now)
-    rows = [(eaten_on, eaten_at, *_entry_values(conn, item)) for item in items]
+    rows = [
+        {"eaten_on": eaten_on, "eaten_at": eaten_at, **_entry_values(conn, item)} for item in items
+    ]
     with conn:
         ids = [
             conn.execute(
-                f"INSERT INTO entries ({', '.join(ENTRY_COLUMNS)}) "
-                f"VALUES ({', '.join('?' for _ in ENTRY_COLUMNS)})",
+                f"INSERT INTO entries ({', '.join(row)}) "
+                f"VALUES ({', '.join(f':{column}' for column in row)})",
                 row,
             ).lastrowid
             for row in rows
@@ -194,16 +188,14 @@ def edit_entry(
     now = now or now_kyiv()
     row = _get_entry(conn, entry_id)
     values: dict[str, Any] = {}
-    amount_field, amount = ("grams", grams) if grams is not None else ("portions", portions)
-    if amount is not None:
-        if row[amount_field] is None:
-            logged_in = "portions" if amount_field == "grams" else "grams"
-            raise CaloriesError(f"Entry {entry_id} is logged in {logged_in}, not {amount_field}")
-        factor = amount / row[amount_field]
-        values[amount_field] = amount
-        values.update(
-            {field: None if row[field] is None else row[field] * factor for field in MACROS}
-        )
+    unit = "grams" if row["grams"] is not None else "portions"
+    for field, amount in (("grams", grams), ("portions", portions)):
+        if amount is None:
+            continue
+        if field != unit:
+            raise CaloriesError(f"Entry {entry_id} is logged in {unit}, not {field}")
+        values[unit] = amount
+        values.update(scaled(macros(row), amount / row[unit]))
     if day is not None:
         at = datetime.fromisoformat(row["eaten_at"]).time()
         values["eaten_on"], values["eaten_at"] = _stamp(day, now, at)

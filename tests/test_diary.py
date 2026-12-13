@@ -3,15 +3,12 @@
 from datetime import UTC, date, datetime
 
 import pytest
+from helpers import NOW, TODAY, log
 from pydantic import ValidationError
 
 from calories_mcp import diary, library
 from calories_mcp.diary import LogItem
 from calories_mcp.errors import CaloriesError
-
-# 10:00 in Kyiv (UTC+2 in December).
-NOW = datetime(2026, 12, 13, 8, 0, tzinfo=UTC)
-TODAY = date(2026, 12, 13)
 
 
 @pytest.fixture
@@ -33,10 +30,6 @@ def yogurt(conn):
     return library.save_food(
         conn, name="Йогурт 2%", kcal=63.3, protein=4.7, fat=2.0, carbs=6.6, source="label"
     )["id"]
-
-
-def log(conn, *items, day=None, now=NOW):
-    return diary.log(conn, [LogItem(**item) for item in items], day, now)
 
 
 def test_granola_and_yogurt_match_per_100g_math(conn, granola, yogurt):

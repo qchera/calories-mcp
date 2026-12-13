@@ -23,15 +23,22 @@ SOURCES: tuple[str, ...] = get_args(Source)
 EDITABLE = ("name", "brand", "barcode", *MACROS, "serving_g", "source", "source_ref", "verified")
 FIND_LIMIT = 10
 
+Nutrients = dict[str, float | None]
+
 
 def round1(value: float | None) -> float | None:
     """A number for output: one decimal; the database keeps full precision."""
     return None if value is None else round(value, 1)
 
 
-def scale(per_100g: float | None, grams: float) -> float | None:
-    """The amount of a nutrient in `grams` of a food with `per_100g`; unknown stays unknown."""
-    return None if per_100g is None else per_100g * grams / 100
+def macros(row: sqlite3.Row) -> Nutrients:
+    """The `MACROS` columns of a food, ingredient or entry row."""
+    return {field: row[field] for field in MACROS}
+
+
+def scaled(nutrients: Nutrients, factor: float) -> Nutrients:
+    """`nutrients` × `factor` (`grams / 100` for a per-100 g food); unknown stays unknown."""
+    return {field: None if value is None else value * factor for field, value in nutrients.items()}
 
 
 def words_condition(column: str, key: str) -> tuple[str, dict[str, str]]:

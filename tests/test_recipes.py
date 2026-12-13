@@ -2,19 +2,15 @@
 dish (temporary database, synthetic foods)."""
 
 import socket
-from datetime import UTC, date, datetime
 
 import pytest
+from helpers import NOW, TODAY, log
 from pydantic import ValidationError
 
 from calories_mcp import diary, library, recipes
 from calories_mcp.diary import LogItem
 from calories_mcp.errors import CaloriesError
 from calories_mcp.recipes import RecipeItem
-
-# 10:00 in Kyiv (UTC+2 in December).
-NOW = datetime(2026, 12, 13, 8, 0, tzinfo=UTC)
-TODAY = date(2026, 12, 13)
 
 
 @pytest.fixture
@@ -62,10 +58,6 @@ POT = {
     "fat": 2.0 * 5 + 8.1 * 4,  # 42.4
     "carbs": 71.0 * 5,  # 355
 }
-
-
-def log(conn, *items, now=NOW):
-    return diary.log(conn, [LogItem(**item) for item in items], None, now)
 
 
 def db_entry(conn, entry_id):
@@ -176,40 +168,25 @@ def test_recipe_needs_portions_or_cooked_weight(conn, capellini):
 
 
 @pytest.mark.parametrize(
-    ("fields", "message"),
+    ("pairs", "fields", "message"),
     [
-        ({"portions": 0}, "portions must be greater than 0"),
-        ({"cooked_weight_g": -5}, "cooked_weight_g must be greater than 0"),
-        ({"name": "  ", "portions": 1}, "can't be empty"),
+        ([("capellini", 100)], {"portions": 0}, "portions must be greater than 0"),
+        ([("capellini", 100)], {"cooked_weight_g": -5}, "cooked_weight_g must be greater than 0"),
+        ([("capellini", 100)], {"name": "  ", "portions": 1}, "can't be empty"),
+        ([("capellini", 100), (99, 50)], {"portions": 1}, "No food with id 99"),
+        ([("capellini", 100), ("capellini", 50)], {"portions": 1}, "listed twice"),
+        ([], {"portions": 1}, "at least one ingredient"),
     ],
 )
-def test_recipe_amount_and_name_errors(conn, capellini, fields, message):
+def test_save_recipe_errors_write_nothing(conn, capellini, pairs, fields, message):
+    """`pairs` are (food, grams); the food "capellini" stands for the fixture's id."""
+    resolved = [(capellini if food == "capellini" else food, grams) for food, grams in pairs]
+
     with pytest.raises(CaloriesError, match=message):
-        recipes.save_recipe(
-            conn, **{"name": "Капеліні", "items": items((capellini, 100)), **fields}
-        )
-
-
-def test_unknown_food_writes_nothing(conn, capellini):
-    with pytest.raises(CaloriesError, match="No food with id 99"):
-        recipes.save_recipe(
-            conn, name="Капеліні", items=items((capellini, 100), (99, 50)), portions=1
-        )
+        recipes.save_recipe(conn, **{"name": "Капеліні", "items": items(*resolved), **fields})
 
     assert conn.execute("SELECT count(*) FROM recipes").fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM recipe_items").fetchone()[0] == 0
-
-
-def test_same_food_twice_is_an_error(conn, capellini):
-    with pytest.raises(CaloriesError, match="listed twice"):
-        recipes.save_recipe(
-            conn, name="Капеліні", items=items((capellini, 100), (capellini, 50)), portions=1
-        )
-
-
-def test_empty_items_is_an_error(conn):
-    with pytest.raises(CaloriesError, match="at least one ingredient"):
-        recipes.save_recipe(conn, name="Порожнеча", items=[], portions=1)
 
 
 def test_ingredient_grams_must_be_positive():
@@ -224,20 +201,21 @@ def test_taken_name_folds_case_and_cyrillic(conn, capellini):
         recipes.save_recipe(conn, name="  борщ ", items=items((capellini, 100)), portions=4)
 
 
-def test_portions_on_a_weight_only_recipe_is_an_error(conn, capellini):
-    recipe = recipes.save_recipe(
-        conn, name="Капеліні", items=items((capellini, 100)), cooked_weight_g=250
-    )
+@pytest.mark.parametrize(
+    ("amount", "logged", "message"),
+    [
+        ({"cooked_weight_g": 250}, {"portions": 1}, "has no portions"),
+        ({"portions": 2}, {"grams": 100}, "has no cooked_weight_g"),
+    ],
+    ids=["portions-on-weight-only", "grams-on-portions-only"],
+)
+def test_logging_in_an_amount_the_recipe_lacks_is_an_error(
+    conn, capellini, amount, logged, message
+):
+    recipe = recipes.save_recipe(conn, name="Капеліні", items=items((capellini, 100)), **amount)
 
-    with pytest.raises(CaloriesError, match="has no portions"):
-        log(conn, {"recipe_id": recipe["id"], "portions": 1})
-
-
-def test_grams_on_a_portions_only_recipe_is_an_error(conn, capellini):
-    recipe = recipes.save_recipe(conn, name="Капеліні", items=items((capellini, 100)), portions=2)
-
-    with pytest.raises(CaloriesError, match="has no cooked_weight_g"):
-        log(conn, {"recipe_id": recipe["id"], "grams": 100})
+    with pytest.raises(CaloriesError, match=message):
+        log(conn, {"recipe_id": recipe["id"], **logged})
 
 
 def test_unknown_recipe_is_an_error(conn):

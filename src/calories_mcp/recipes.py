@@ -15,12 +15,18 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from calories_mcp.errors import CaloriesError
-from calories_mcp.library import MACROS, food_row, round1, scale, words_condition
+from calories_mcp.library import (
+    MACROS,
+    Nutrients,
+    food_row,
+    macros,
+    round1,
+    scaled,
+    words_condition,
+)
 from calories_mcp.text import normalize_key
 
 FIND_LIMIT = 50
-
-Nutrients = dict[str, float | None]
 
 
 class RecipeItem(BaseModel):
@@ -54,18 +60,22 @@ def _sum_all(values: Sequence[float | None]) -> float | None:
     return None if any(value is None for value in values) else sum(values)
 
 
+def _item_nutrients(item: sqlite3.Row) -> Nutrients:
+    """Nutrients of one ingredient row's grams, at full precision."""
+    return scaled(macros(item), item["grams"] / 100)
+
+
+def _sum_items(amounts: Sequence[Nutrients]) -> Nutrients:
+    """The whole pot from its ingredients' nutrients; None where any ingredient's is unknown."""
+    return {field: _sum_all([amount[field] for amount in amounts]) for field in MACROS}
+
+
 def recipe_totals(conn: sqlite3.Connection, recipe_id: int) -> Nutrients:
     """Nutrients of the whole pot at full precision; None where any ingredient's is unknown."""
-    rows = _item_rows(conn, recipe_id)
-    return {field: _sum_all([scale(row[field], row["grams"]) for row in rows]) for field in MACROS}
+    return _sum_items([_item_nutrients(item) for item in _item_rows(conn, recipe_id)])
 
 
-def scaled(totals: Nutrients, factor: float) -> Nutrients:
-    """`totals` × `factor`; unknown stays unknown."""
-    return {field: None if value is None else value * factor for field, value in totals.items()}
-
-
-def _rounded(values: Nutrients) -> dict[str, float | None]:
+def _rounded(values: Nutrients) -> Nutrients:
     return {field: round1(value) for field, value in values.items()}
 
 
@@ -77,7 +87,8 @@ def get_recipe(conn: sqlite3.Connection, recipe_id: int) -> dict[str, Any]:
 
 def _recipe_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     items = _item_rows(conn, row["id"])
-    totals = recipe_totals(conn, row["id"])
+    amounts = [_item_nutrients(item) for item in items]
+    totals = _sum_items(amounts)
     portions, cooked = row["portions"], row["cooked_weight_g"]
     return {
         "id": row["id"],
@@ -89,9 +100,9 @@ def _recipe_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
                 "food_id": item["food_id"],
                 "name": item["name"],
                 "grams": round1(item["grams"]),
-                **{field: round1(scale(item[field], item["grams"])) for field in MACROS},
+                **_rounded(amount),
             }
-            for item in items
+            for item, amount in zip(items, amounts, strict=True)
         ],
         "totals": _rounded(totals),
         "per_portion": None if portions is None else _rounded(scaled(totals, 1 / portions)),
@@ -111,8 +122,6 @@ def _check_items(conn: sqlite3.Connection, items: Sequence[RecipeItem]) -> None:
         raise CaloriesError("A recipe needs at least one ingredient")
     seen: set[int] = set()
     for item in items:
-        if item.grams <= 0:
-            raise CaloriesError("An ingredient's grams must be greater than 0")
         food = food_row(conn, item.food_id)  # Unknown id -> CaloriesError.
         if item.food_id in seen:
             raise CaloriesError(
@@ -195,7 +204,7 @@ def update_recipe(
     if items is not None:
         _check_items(conn, items)
     with conn:
-        if "name_key" in values:
+        if name is not None:
             _check_name_free(conn, values["name_key"], recipe_id)
         if values:
             assignments = ", ".join(f"{field} = ?" for field in values)
