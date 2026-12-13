@@ -1,6 +1,6 @@
 """The MCP tool functions: thin wrappers that parse arguments and call `library` /
-`recipes` / `diary` (and `off`, Open Food Facts, from `find_food` when the library has no
-match).
+`recipes` / `diary` (and `off`, Open Food Facts, and `usda`, USDA FoodData Central, from
+`find_food` when the library has no match).
 
 Each call opens its own short-lived connection: sync tools run on worker threads, and a
 sqlite3 connection must not be shared between threads. The schema is migrated once, when the
@@ -14,7 +14,7 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from calories_mcp import db, diary, library, off, recipes
+from calories_mcp import db, diary, external, library, off, recipes, usda
 from calories_mcp.dates import parse_date
 from calories_mcp.diary import LogItem
 from calories_mcp.library import (
@@ -52,8 +52,8 @@ CookedWeight = Annotated[
     Field(**COOKED_WEIGHT_G.field_kwargs(), description="Weight of the whole cooked dish in grams"),
 ]
 # One short line each: the full rule is in find_food's description (server.TOOLS).
-OFF_FOUND = "off_results: Open Food Facts candidates, NOT saved; see find_food's description."
-OFF_NOT_FOUND = "Not in the library or Open Food Facts: ask the owner for the label values."
+FOUND = "off_results/usda_results are candidates, NOT saved; see find_food's description."
+NOT_FOUND = "Not in the library or the outside sources: ask the owner for the label values."
 DateArg = Annotated[
     str | None, Field(description='YYYY-MM-DD, "today" or "yesterday" (Kyiv); default today')
 ]
@@ -145,9 +145,21 @@ def find_food(
         foods = library.find_food(conn, query=query, barcode=barcode)
     if foods:
         return {"foods": foods}
-    # Library first (D2): Open Food Facts only when nothing is saved.
-    found = off.CLIENT.find(query, barcode)
-    return {"foods": [], "off_results": found, "note": OFF_FOUND if found else OFF_NOT_FOUND}
+    # Library first (D2): the outside sources only when nothing is saved. Open Food Facts by
+    # the library's rule; USDA by name only, and only with a key (D11).
+    by_name = bool(query and query.strip())
+    off_client, usda_client = off.CLIENT, usda.CLIENT
+    sources = [external.Source("off_results", off.SERVICE, lambda: off_client.find(query, barcode))]
+    if by_name and usda_client is not None:
+        sources.append(
+            external.Source("usda_results", usda.SERVICE, lambda: usda_client.search(query))
+        )
+    results, notes = external.search_all(sources)
+    found = any(results.values())
+    notes.insert(0, FOUND if found else NOT_FOUND)
+    if by_name and usda_client is None and not found:
+        notes.append(usda.NO_CLIENT_NOTE)
+    return {"foods": [], **results, "note": " ".join(notes)}
 
 
 def save_recipe(

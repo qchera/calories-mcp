@@ -7,7 +7,7 @@ import httpx2
 import pytest
 from helpers import install_off
 
-from calories_mcp import db
+from calories_mcp import db, usda
 
 
 @pytest.fixture(autouse=True)
@@ -62,3 +62,12 @@ def failing_off_client(monkeypatch):
     """The process-wide Open Food Facts client, on a transport that fails the test if it is
     called; OFF tests install their own stub with `install_off` (tests/helpers.py)."""
     install_off(monkeypatch, unexpected_off_request)
+
+
+@pytest.fixture(autouse=True)
+def usda_not_configured(monkeypatch):
+    """No process-wide USDA client (not configured, with that note), whatever key the owner's environment
+    held at import; USDA tests install their own stub with a fake key (`install_usda`,
+    tests/helpers.py)."""
+    monkeypatch.setattr(usda, "CLIENT", None)
+    monkeypatch.setattr(usda, "NO_CLIENT_NOTE", usda.NOT_CONFIGURED)
