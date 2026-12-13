@@ -67,10 +67,10 @@ def test_server_name():
 TOOL_ANNOTATIONS = {
     "find_food": server.READ_ONLY,
     "save_food": server.WRITES_LOCAL_DB,
-    "update_food": server.CHANGES_LOCAL_DB,
+    "update_food": server.EDITS_LOCAL_DB,
     "log": server.WRITES_LOCAL_DB,
-    "edit_entry": server.CHANGES_LOCAL_DB,
-    "delete_entry": server.CHANGES_LOCAL_DB,
+    "edit_entry": server.EDITS_LOCAL_DB,
+    "delete_entry": server.DELETES_LOCAL_DB,
     "get_day": server.READ_ONLY,
     "get_week": server.READ_ONLY,
 }
@@ -83,7 +83,8 @@ def test_server_registers_every_tool_with_its_annotations():
     assert all(tool.description for tool in tools)
 
 
-def test_read_tools_are_read_only_and_delete_is_destructive():
+def test_read_tools_are_read_only_and_only_delete_is_destructive():
+    """Edits are not destructive (owner decision D9): no confirmation prompt per correction."""
     by_name = {tool.name: tool.annotations for tool in list_tools(server.build_server())}
 
     for name in ("find_food", "get_day", "get_week"):
@@ -92,6 +93,10 @@ def test_read_tools_are_read_only_and_delete_is_destructive():
         assert by_name[name].read_only_hint is False
     assert by_name["delete_entry"].destructive_hint is True
     assert by_name["delete_entry"].idempotent_hint is True
+    for name in set(by_name) - {"delete_entry"}:
+        assert by_name[name].destructive_hint is False
+    for name in ("update_food", "edit_entry"):
+        assert by_name[name].idempotent_hint is True
 
 
 def test_build_server_migrates_the_database(tmp_db):

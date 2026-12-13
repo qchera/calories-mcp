@@ -31,17 +31,22 @@ INSTRUCTIONS = (
 )
 
 # Tool annotations. Every tool passes one to `add_tool` explicitly: there is no default, so a
-# write or delete tool cannot be advertised as read-only by omission. A tool that deletes or
-# overwrites data uses CHANGES_LOCAL_DB (destructive_hint=True).
+# write or delete tool cannot be advertised as read-only by omission. Edits that overwrite values
+# the owner asked to change are not destructive here (owner decision D9): they can be repeated
+# with another value. Only deletion is destructive (DELETES_LOCAL_DB, destructive_hint=True).
 
 # Reads the local database only.
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
-# Changes the local database (adds or edits rows), not destructive (see above for deleting tools).
+# Adds rows to the local database, not destructive.
 WRITES_LOCAL_DB = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
 )
-# Overwrites or deletes local rows (the old values are gone); repeating the call changes nothing more.
-CHANGES_LOCAL_DB = ToolAnnotations(
+# Edits local rows to the values the owner asked for; repeating the call changes nothing more.
+EDITS_LOCAL_DB = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
+# Deletes local rows (the old values are gone); repeating the call changes nothing more.
+DELETES_LOCAL_DB = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
 )
 
@@ -69,7 +74,7 @@ TOOLS = (
     ),
     (
         tools.update_food,
-        CHANGES_LOCAL_DB,
+        EDITS_LOCAL_DB,
         (
             "Correct a library food: pass only the fields to change, plus aliases to add/remove. "
             "Past diary entries keep their logged values."
@@ -87,7 +92,7 @@ TOOLS = (
     ),
     (
         tools.edit_entry,
-        CHANGES_LOCAL_DB,
+        EDITS_LOCAL_DB,
         (
             "Correct a diary entry: new grams (its nutrients scale proportionally) and/or move it "
             "to another date. Returns the entry and that day's totals."
@@ -95,7 +100,7 @@ TOOLS = (
     ),
     (
         tools.delete_entry,
-        CHANGES_LOCAL_DB,
+        DELETES_LOCAL_DB,
         ("Delete a diary entry by id. Returns what was deleted and the day's totals."),
     ),
     (
