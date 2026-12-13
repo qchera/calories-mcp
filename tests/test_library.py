@@ -3,18 +3,14 @@
 import math
 
 import pytest
+from helpers import save_food
 
 from calories_mcp import library
 from calories_mcp.errors import CaloriesError
 
 
-def save(conn, name="гранола axa", **fields):
-    values = {"kcal": 437.0, "protein": 9.5, "fat": 18.0, "carbs": 58.0, "source": "label"}
-    return library.save_food(conn, name=name, **{**values, **fields})
-
-
 def test_save_food_returns_per_100g_values_and_alias_keys(conn):
-    food = save(conn, brand=" Axa ", serving_g=40, aliases=["  Гранола ", "гранола", "Мюслі"])
+    food = save_food(conn, brand=" Axa ", serving_g=40, aliases=["  Гранола ", "гранола", "Мюслі"])
 
     assert food["name"] == "гранола axa"
     assert food["brand"] == "Axa"
@@ -25,7 +21,7 @@ def test_save_food_returns_per_100g_values_and_alias_keys(conn):
 
 
 def test_unknown_macro_is_stored_as_null_not_zero(conn):
-    food = save(conn, fat=None)
+    food = save_food(conn, fat=None)
 
     assert food["per_100g"]["fat"] is None
     assert conn.execute("SELECT fat FROM foods").fetchone()[0] is None
@@ -42,7 +38,7 @@ def test_unknown_macro_is_stored_as_null_not_zero(conn):
 )
 def test_save_food_rejects_bad_values(conn, fields, message):
     with pytest.raises(CaloriesError, match=message):
-        save(conn, **fields)
+        save_food(conn, **fields)
 
 
 @pytest.mark.parametrize(
@@ -51,11 +47,11 @@ def test_save_food_rejects_bad_values(conn, fields, message):
 )
 def test_non_finite_values_are_rejected_and_write_nothing(conn, fields):
     """For direct callers: the tools' `allow_inf_nan=False` does not protect them."""
-    food = save(conn)
+    food = save_food(conn)
     field = next(iter(fields))
 
     with pytest.raises(CaloriesError, match=f"{field} must be (between|greater than)"):
-        save(conn, name="Сіль", **fields)
+        save_food(conn, name="Сіль", **fields)
     with pytest.raises(CaloriesError, match=f"{field} must be (between|greater than)"):
         library.update_food(conn, food["id"], fields)
 
@@ -64,34 +60,34 @@ def test_non_finite_values_are_rejected_and_write_nothing(conn, fields):
 
 
 def test_duplicate_barcode_names_the_existing_food(conn):
-    first = save(conn, barcode="4820000000001")
+    first = save_food(conn, barcode="4820000000001")
 
     with pytest.raises(CaloriesError, match=f'food {first["id"]} "гранола axa"'):
-        save(conn, name="інша гранола", barcode=" 4820000000001 ")
+        save_food(conn, name="інша гранола", barcode=" 4820000000001 ")
     assert conn.execute("SELECT count(*) FROM foods").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("query", ["Гранола", "ГРАНОЛА AXA", "axa", "  гран  ", "мюслі"])
 def test_find_food_is_case_insensitive_for_cyrillic(conn, query):
     """SQLite's lower() folds ASCII only; the search must still find "гранола axa"."""
-    food = save(conn, aliases=["Мюслі"])
-    save(conn, name="Йогурт грецький")
+    food = save_food(conn, aliases=["Мюслі"])
+    save_food(conn, name="Йогурт грецький")
 
     assert [found["id"] for found in library.find_food(conn, query=query)] == [food["id"]]
 
 
 def test_find_food_matches_every_word_across_name_brand_and_alias(conn):
-    food = save(conn, name="Гранола", brand="Axa", aliases=["сніданок"])
-    save(conn, name="Гранола", brand="Інша")
+    food = save_food(conn, name="Гранола", brand="Axa", aliases=["сніданок"])
+    save_food(conn, name="Гранола", brand="Інша")
 
     assert [f["id"] for f in library.find_food(conn, query="axa гранола")] == [food["id"]]
     assert [f["id"] for f in library.find_food(conn, query="сніданок axa")] == [food["id"]]
 
 
 def test_find_food_puts_exact_matches_first(conn):
-    longer = save(conn, name="йогурт з ягодами")
-    exact = save(conn, name="Йогурт")
-    by_alias = save(conn, name="Греко", aliases=["йогурт"])
+    longer = save_food(conn, name="йогурт з ягодами")
+    exact = save_food(conn, name="Йогурт")
+    by_alias = save_food(conn, name="Греко", aliases=["йогурт"])
 
     ids = [f["id"] for f in library.find_food(conn, query="йогурт")]
 
@@ -100,15 +96,15 @@ def test_find_food_puts_exact_matches_first(conn):
 
 
 def test_find_food_by_barcode(conn):
-    food = save(conn, barcode="4820000000001")
-    save(conn, name="інша", barcode="4820000000002")
+    food = save_food(conn, barcode="4820000000001")
+    save_food(conn, name="інша", barcode="4820000000002")
 
     assert [f["id"] for f in library.find_food(conn, barcode="4820000000001")] == [food["id"]]
     assert library.find_food(conn, barcode="0000") == []
 
 
 def test_find_food_without_match_is_empty(conn):
-    save(conn)
+    save_food(conn)
 
     assert library.find_food(conn, query="борщ") == []
 
@@ -120,13 +116,13 @@ def test_find_food_needs_a_query_or_barcode(conn):
 
 def test_find_food_returns_at_most_ten(conn):
     for number in range(12):
-        save(conn, name=f"гранола {number}")
+        save_food(conn, name=f"гранола {number}")
 
     assert len(library.find_food(conn, query="гранола")) == library.FIND_LIMIT
 
 
 def test_update_food_changes_only_given_fields_and_aliases(conn):
-    food = save(conn, aliases=["гранола", "мюслі"])
+    food = save_food(conn, aliases=["гранола", "мюслі"])
 
     updated = library.update_food(
         conn,
@@ -142,7 +138,7 @@ def test_update_food_changes_only_given_fields_and_aliases(conn):
 
 
 def test_update_food_rename_is_found_by_new_name_only(conn):
-    food = save(conn)
+    food = save_food(conn)
 
     library.update_food(conn, food["id"], {"name": "Гранола медова"})
 
@@ -151,8 +147,8 @@ def test_update_food_rename_is_found_by_new_name_only(conn):
 
 
 def test_update_food_rejects_a_barcode_of_another_food(conn):
-    save(conn, barcode="111")
-    other = save(conn, name="інша")
+    save_food(conn, barcode="111")
+    other = save_food(conn, name="інша")
 
     with pytest.raises(CaloriesError, match="already saved"):
         library.update_food(conn, other["id"], {"barcode": "111"})
@@ -164,7 +160,7 @@ def test_update_food_rejects_a_barcode_of_another_food(conn):
 def test_update_food_unknown_id_and_nothing_to_change(conn):
     with pytest.raises(CaloriesError, match="No food with id 99"):
         library.update_food(conn, 99, {"kcal": 1.0})
-    food = save(conn)
+    food = save_food(conn)
     with pytest.raises(CaloriesError, match="Nothing to change"):
         library.update_food(conn, food["id"], {"kcal": None})
 
@@ -182,10 +178,10 @@ def test_update_food_unknown_id_and_nothing_to_change(conn):
 )
 def test_out_of_range_values_are_rejected_and_write_nothing(conn, fields, message):
     """Code review (medium): kcal=1e308 was saved and made logged entries overflow to inf."""
-    food = save(conn)
+    food = save_food(conn)
 
     with pytest.raises(CaloriesError, match=message):
-        save(conn, name="Сіль", **fields)
+        save_food(conn, name="Сіль", **fields)
     with pytest.raises(CaloriesError, match=message):
         library.update_food(conn, food["id"], fields)
 
@@ -194,7 +190,7 @@ def test_out_of_range_values_are_rejected_and_write_nothing(conn, fields, messag
 
 
 def test_boundary_values_are_accepted(conn):
-    food = save(conn, kcal=1000, protein=100, fat=0, carbs=100, serving_g=5000)
+    food = save_food(conn, kcal=1000, protein=100, fat=0, carbs=100, serving_g=5000)
 
     assert food["per_100g"] == {"kcal": 1000, "protein": 100, "fat": 0, "carbs": 100}
     assert food["serving_g"] == 5000
@@ -203,7 +199,7 @@ def test_boundary_values_are_accepted(conn):
 def test_pure_fat_at_902_kcal_is_accepted(conn):
     """Code review (medium, round 3): USDA lists lard, beef tallow and cod liver oil at
     902 kcal per 100 g, so a 900 kcal cap rejected real foods."""
-    food = save(conn, name="Смалець", kcal=902, protein=0, fat=100, carbs=0)
+    food = save_food(conn, name="Смалець", kcal=902, protein=0, fat=100, carbs=0)
 
     assert food["per_100g"] == {"kcal": 902, "protein": 0, "fat": 100, "carbs": 0}
 
@@ -211,7 +207,7 @@ def test_pure_fat_at_902_kcal_is_accepted(conn):
 def test_bounds_are_input_only_an_older_row_stays_usable(conn):
     """A food saved before the bounds (here 1500 kcal, written directly) is still read and
     can have other fields corrected: only the values given are checked."""
-    food = save(conn)
+    food = save_food(conn)
     conn.execute("UPDATE foods SET kcal = 1500 WHERE id = ?", (food["id"],))
 
     updated = library.update_food(conn, food["id"], {"name": "гранола стара"})

@@ -2,7 +2,6 @@
 dish (temporary database, synthetic foods)."""
 
 import math
-import socket
 
 import pytest
 from helpers import NOW, TODAY, log
@@ -65,17 +64,9 @@ def db_entry(conn, entry_id):
     return conn.execute("SELECT * FROM entries WHERE id = ?", (entry_id,)).fetchone()
 
 
-@pytest.fixture
-def no_network(monkeypatch):
-    def refuse(*args, **kwargs):
-        raise AssertionError("network used")
-
-    monkeypatch.setattr(socket, "socket", refuse)
-    monkeypatch.setattr(socket, "create_connection", refuse)
-
-
-def test_half_capellini_with_mince_is_computed_from_the_recipe(conn, pasta, no_network):
-    """BACKLOG A4: ½ portion of «Капеліні з фаршем» from the recipe, no network: totals / 4."""
+def test_half_capellini_with_mince_is_computed_from_the_recipe(conn, pasta):
+    """BACKLOG A4: ½ portion of «Капеліні з фаршем» from the recipe, no network (blocked for
+    every test by `conftest.no_network`): totals / 4."""
     entry = log(conn, {"recipe_id": pasta["id"], "portions": 0.5})["logged"][0]
 
     row = db_entry(conn, entry["id"])
@@ -95,7 +86,7 @@ def test_half_capellini_with_mince_is_computed_from_the_recipe(conn, pasta, no_n
     )
 
 
-def test_grams_of_the_cooked_dish_scale_by_cooked_weight(conn, pasta, no_network):
+def test_grams_of_the_cooked_dish_scale_by_cooked_weight(conn, pasta):
     entry = log(conn, {"recipe_id": pasta["id"], "grams": 300})["logged"][0]
 
     row = db_entry(conn, entry["id"])

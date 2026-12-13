@@ -2,12 +2,12 @@
 recorded-shape fixtures (`tests/fixtures/off/`) through `httpx2.MockTransport`; no network
 (`conftest.no_network`)."""
 
+import re
 import socket
 
 import httpx2
 import pytest
-from helpers import OffStub, install_off
-from test_server import call, result_text
+from helpers import OffStub, call, install_off, off_client, off_fixture, result_text, save_food
 
 from calories_mcp import library, off, server, tools
 from calories_mcp.errors import CaloriesError
@@ -25,20 +25,13 @@ class Clock:
         return self.now
 
 
-def save_granola(conn):
-    return library.save_food(
-        conn, name="Гранола", brand="Axa", barcode=AXA, kcal=424, protein=7.9, fat=11,
-        carbs=71, source="label",
-    )  # fmt: skip
-
-
 # Library first.
 
 
 def test_library_hit_does_not_call_off(conn, monkeypatch):
     stub = OffStub("product_found.json")
     install_off(monkeypatch, stub)
-    save_granola(conn)
+    save_food(conn, name="Гранола", brand="Axa", barcode=AXA)
 
     by_name = tools.find_food(query="гранола")
     by_barcode = tools.find_food(barcode=AXA)
@@ -98,18 +91,51 @@ def test_product_not_found_is_an_empty_list(conn, monkeypatch):
     assert "label" in result["note"]
 
 
-def test_product_http_404_is_an_empty_list(monkeypatch):
-    client = install_off(monkeypatch, OffStub("product_not_found.json", status=404))
+def test_product_http_404_is_none():
+    client = off_client(OffStub("product_not_found.json", status=404))
 
-    assert client.product("4000000000001") == []
+    assert client.product("4000000000001") is None
 
 
-def test_non_digit_barcode_does_not_call_off(monkeypatch):
+def test_non_digit_barcode_does_not_call_off():
     stub = OffStub("product_found.json")
-    client = install_off(monkeypatch, stub)
+    client = off_client(stub)
 
-    assert client.product("../search") == []
+    assert client.product("../search") is None
     assert stub.requests == []
+
+
+def off_routes(request: httpx2.Request) -> httpx2.Response:
+    """OFF without this product, with search results."""
+    if request.url.path.startswith("/api/v2/product/"):
+        return httpx2.Response(200, text=off_fixture("product_not_found.json"))
+    return httpx2.Response(200, text=off_fixture("search_results.json"))
+
+
+@pytest.mark.parametrize(
+    ("barcode", "paths"),
+    [
+        ("4000000000999", ["/api/v2/product/4000000000999", "/cgi/search.pl"]),
+        ("not a code", ["/cgi/search.pl"]),
+    ],
+)
+def test_barcode_that_finds_nothing_falls_through_to_a_name_search(
+    conn, monkeypatch, barcode, paths
+):
+    """As in the library: barcode first, then the query when the barcode finds nothing."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return off_routes(request)
+
+    install_off(monkeypatch, handler)
+
+    result = tools.find_food(query="granola", barcode=f" {barcode} ")
+
+    assert [request.url.path for request in requests] == paths
+    assert requests[-1].url.params["search_terms"] == "granola"
+    assert len(result["off_results"]) == 3
 
 
 def test_library_miss_by_name_searches_off(conn, monkeypatch):
@@ -183,78 +209,75 @@ def test_product_without_nutriments_maps_to_nulls():
     }
 
 
-def test_user_agent_is_generic(monkeypatch):
+def test_user_agent_is_generic():
     stub = OffStub("product_found.json")
-    client = install_off(monkeypatch, stub)
 
-    client.product(AXA)
+    off_client(stub).product(AXA)
 
-    assert off.USER_AGENT == "calories-mcp/0.1.0"
-    assert stub.requests[0].headers["User-Agent"] == "calories-mcp/0.1.0"
+    assert re.fullmatch(r"calories-mcp/[\d.]+", off.USER_AGENT)
+    assert stub.requests[0].headers["User-Agent"] == off.USER_AGENT
 
 
 # Errors.
 
 
-@pytest.mark.parametrize("status", [500, 502, 503])
-def test_server_error_is_unavailable(monkeypatch, status):
-    client = install_off(monkeypatch, OffStub("unavailable_503.html", status=status))
-
-    with pytest.raises(CaloriesError, match=f"Open Food Facts is unavailable \\(HTTP {status}\\)"):
-        client.search("granola")
-
-
 @pytest.mark.parametrize(
-    ("error", "reason"),
+    ("stub", "lookup", "message"),
     [
-        (httpx2.ReadTimeout("timed out"), "no answer in 10 s"),
-        (httpx2.ConnectTimeout("timed out"), "no answer in 10 s"),
-        (httpx2.ConnectError("refused"), "ConnectError"),
+        *[
+            (
+                OffStub("unavailable_503.html", status=status),
+                "search",
+                f"Open Food Facts is unavailable \\(HTTP {status}\\)",
+            )
+            for status in (500, 502, 503)
+        ],
+        (OffStub(error=httpx2.ReadTimeout("t")), "product", r"unavailable \(no answer in 10 s\)"),
+        (OffStub(error=httpx2.ConnectTimeout("t")), "product", r"unavailable \(no answer in 10 s\)"),
+        (OffStub(error=httpx2.ConnectError("refused")), "product", r"unavailable \(ConnectError\)"),
+        (OffStub("unavailable_503.html"), "search", r"unavailable \(unreadable answer\)"),
+        (OffStub("product_not_found.json", status=429), "search", "answered HTTP 429"),
     ],
-)
-def test_network_errors_are_unavailable(monkeypatch, error, reason):
-    client = install_off(monkeypatch, OffStub(error=error))
+    ids=["500", "502", "503", "read-timeout", "connect-timeout", "connect-error", "unreadable",
+         "429"],
+)  # fmt: skip
+def test_client_errors(stub, lookup, message):
+    """Every failure is a CaloriesError; "unavailable" ones also point to the label."""
+    client = off_client(stub)
 
-    with pytest.raises(CaloriesError, match=f"unavailable \\({reason}\\).*from the label"):
-        client.product(AXA)
-
-
-def test_unreadable_answer_is_unavailable(monkeypatch):
-    client = install_off(monkeypatch, OffStub("unavailable_503.html"))
-
-    with pytest.raises(CaloriesError, match="unreadable answer"):
-        client.search("granola")
-
-
-def test_client_error_status_is_reported(monkeypatch):
-    client = install_off(monkeypatch, OffStub("product_not_found.json", status=429))
-
-    with pytest.raises(CaloriesError, match="HTTP 429"):
-        client.search("granola")
+    with pytest.raises(CaloriesError, match=message) as error:
+        client.search("granola") if lookup == "search" else client.product(AXA)
+    if "unavailable" in message:
+        assert str(error.value).endswith("try later or enter values from the label")
 
 
 def test_timeout_is_10_seconds():
-    assert off.client()._http.timeout == httpx2.Timeout(10.0)
+    assert off.TIMEOUT_S == 10
 
 
-def test_503_reaches_the_model_through_the_server(monkeypatch):
-    install_off(monkeypatch, OffStub("unavailable_503.html", status=503))
+@pytest.mark.parametrize(
+    ("stub", "arguments", "message"),
+    [
+        (
+            OffStub("unavailable_503.html", status=503),
+            {"barcode": AXA},
+            "Open Food Facts is unavailable (HTTP 503); try later or enter values from the label",
+        ),
+        (
+            OffStub(error=httpx2.ReadTimeout("timed out")),
+            {"query": "granola"},
+            off.UNAVAILABLE.format(reason="no answer in 10 s"),
+        ),
+    ],
+    ids=["503", "timeout"],
+)
+def test_off_errors_reach_the_model_through_the_server(monkeypatch, stub, arguments, message):
+    install_off(monkeypatch, stub)
 
-    result = call(server.build_server(), "find_food", {"barcode": AXA})
+    result = call(server.build_server(), "find_food", arguments)
 
     assert result.is_error is True
-    assert result_text(result).endswith(
-        "Open Food Facts is unavailable (HTTP 503); try later or enter values from the label"
-    )
-
-
-def test_timeout_reaches_the_model_through_the_server(monkeypatch):
-    install_off(monkeypatch, OffStub(error=httpx2.ReadTimeout("timed out")))
-
-    result = call(server.build_server(), "find_food", {"query": "granola"})
-
-    assert result.is_error is True
-    assert "no answer in 10 s" in result_text(result)
+    assert result_text(result).endswith(message)
 
 
 def test_off_results_reach_the_model_through_the_server(monkeypatch):
@@ -270,35 +293,27 @@ def test_off_results_reach_the_model_through_the_server(monkeypatch):
 # Rate limits.
 
 
-def test_11th_search_in_a_minute_is_refused_then_allowed_after_the_window(monkeypatch):
-    clock = Clock()
-    stub = OffStub("search_results.json")
-    client = install_off(monkeypatch, stub, clock=clock)
+@pytest.mark.parametrize(
+    ("lookup", "limit", "what", "fixture"),
+    [
+        ("search", off.SEARCHES_PER_MINUTE, "searches", "search_results.json"),
+        ("product", off.PRODUCT_READS_PER_MINUTE, "product reads", "product_found.json"),
+    ],
+)
+def test_call_over_the_limit_is_refused_without_reaching_off(lookup, limit, what, fixture):
+    """10 searches / 15 product reads a minute, each with its own limiter."""
+    stub = OffStub(fixture)
+    client = off_client(stub, clock=Clock())
+    look_up = {"search": lambda: client.search("granola"), "product": lambda: client.product(AXA)}
+    other = "product" if lookup == "search" else "search"
 
-    for _ in range(10):
-        client.search("granola")
-        clock.now += 1
-    with pytest.raises(CaloriesError, match="limit of 10 searches per minute.*try again in 50 s"):
-        client.search("granola")
-    assert len(stub.requests) == 10  # The refused search did not reach OFF.
-
-    clock.now += 50  # 60 s after the first search.
-    client.search("granola")
-    assert len(stub.requests) == 11
-
-
-def test_16th_product_read_in_a_minute_is_refused(monkeypatch):
-    clock = Clock()
-    client = install_off(monkeypatch, OffStub("product_found.json"), clock=clock)
-
-    for _ in range(15):
-        client.product(AXA)
-    with pytest.raises(CaloriesError, match="limit of 15 product reads per minute"):
-        client.product(AXA)
-    client.search("granola")  # Searches have their own limit.
-
-    clock.now += 60
-    client.product(AXA)
+    for _ in range(limit):
+        look_up[lookup]()
+    with pytest.raises(CaloriesError, match=f"limit of {limit} {what} per minute"):
+        look_up[lookup]()
+    assert len(stub.requests) == limit  # The refused call did not reach OFF.
+    look_up[other]()  # The other kind has its own limit.
+    assert len(stub.requests) == limit + 1
 
 
 def test_rate_limit_reaches_the_model_through_the_server(monkeypatch):

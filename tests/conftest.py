@@ -5,8 +5,9 @@ import socket
 
 import httpx2
 import pytest
+from helpers import install_off
 
-from calories_mcp import db, off
+from calories_mcp import db
 
 
 @pytest.fixture(autouse=True)
@@ -57,9 +58,7 @@ def unexpected_off_request(request: httpx2.Request) -> httpx2.Response:
 
 
 @pytest.fixture(autouse=True)
-def off_client(monkeypatch):
+def failing_off_client(monkeypatch):
     """The process-wide Open Food Facts client, on a transport that fails the test if it is
-    called; OFF tests replace it with `install_off` (tests/helpers.py)."""
-    client = off.OffClient(transport=httpx2.MockTransport(unexpected_off_request))
-    monkeypatch.setattr(off, "_client", client)
-    return client
+    called; OFF tests install their own stub with `install_off` (tests/helpers.py)."""
+    install_off(monkeypatch, unexpected_off_request)

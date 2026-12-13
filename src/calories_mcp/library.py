@@ -52,12 +52,14 @@ class Range:
     high: float
     low_open: bool = False
 
+    def contains(self, value: float) -> bool:
+        """True when `value` is inside the range; inf and NaN never are."""
+        inside = self.low < value if self.low_open else self.low <= value
+        return inside and value <= self.high
+
     def check(self, field: str, value: float | None) -> None:
         """A CaloriesError when `value` (None = not given) is outside the range."""
-        if value is None:
-            return
-        inside = self.low < value if self.low_open else self.low <= value
-        if not (inside and value <= self.high):
+        if value is not None and not self.contains(value):
             raise CaloriesError(f"{field} must be {self}")
 
     def __str__(self) -> str:
@@ -115,7 +117,7 @@ def _register_food_key(conn: sqlite3.Connection) -> None:
     conn.create_function("food_key", 1, _food_key, deterministic=True)
 
 
-def _clean(text: str | None) -> str | None:
+def clean_text(text: str | None) -> str | None:
     """Trimmed text, or None for missing or blank."""
     if text is None:
         return None
@@ -201,16 +203,16 @@ def save_food(
 ) -> dict[str, Any]:
     """Add a food (nutrients per 100 g) with its aliases; a taken barcode is an error."""
     values = {
-        "name": _clean(name),
-        "brand": _clean(brand),
-        "barcode": _clean(barcode),
+        "name": clean_text(name),
+        "brand": clean_text(brand),
+        "barcode": clean_text(barcode),
         "kcal": kcal,
         "protein": protein,
         "fat": fat,
         "carbs": carbs,
         "serving_g": serving_g,
         "source": source,
-        "source_ref": _clean(source_ref),
+        "source_ref": clean_text(source_ref),
         "verified": int(verified),
     }
     _check_values(values)
@@ -245,7 +247,7 @@ def update_food(
     values = {field: value for field, value in changes.items() if value is not None}
     for field in ("name", "brand", "barcode", "source_ref"):
         if field in values:
-            values[field] = _clean(values[field])  # A blank name becomes None: rejected below.
+            values[field] = clean_text(values[field])  # A blank name becomes None: rejected below.
     if "verified" in values:
         values["verified"] = int(values["verified"])
     add_keys, remove_keys = _alias_keys(add_aliases), _alias_keys(remove_aliases)
@@ -277,7 +279,7 @@ def find_food(
     """Foods matching `barcode` exactly, else every word of `query` (as a `normalize_key()`
     substring) in the name, brand or aliases. Exact name/alias matches and verified foods
     come first; at most `FIND_LIMIT`. No match is an empty list, not an error."""
-    barcode = _clean(barcode)
+    barcode = clean_text(barcode)
     if barcode is not None:
         row = conn.execute("SELECT * FROM foods WHERE barcode = ?", (barcode,)).fetchone()
         if row is not None or query is None:

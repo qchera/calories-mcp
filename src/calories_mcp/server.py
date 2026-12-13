@@ -25,12 +25,12 @@ from calories_mcp import db, tools
 SERVER_NAME = "calories-mcp"
 INSTRUCTIONS = (
     "Personal calorie tracker: the owner's food library and diary with kcal, protein, fat and "
-    "carbs per item and per day. To log a meal: find_food for each item; if a food is missing, "
-    "find_food shows Open Food Facts candidates (not saved): save_food the one the owner "
-    "confirms (source off, or the label values); then log all items in one call. For a "
-    "home-cooked dish: find_recipe, then log it by portions or by grams of the cooked dish "
-    "(save_recipe it first if missing); cooked again with a different weight or number of "
-    "portions, update_recipe it. Unknown nutrients are null, never 0. Dates are Kyiv dates."
+    "carbs per item and per day. To log a meal: find_food for each item; save_food a missing "
+    "one only after the owner confirms it (find_food's description says how); then log all "
+    "items in one call. For a home-cooked dish: find_recipe, then log it by portions or by "
+    "grams of the cooked dish (save_recipe it first if missing); cooked again with a "
+    "different weight or number of portions, update_recipe it. Unknown nutrients are null, "
+    "never 0. Dates are Kyiv dates."
 )
 
 # Tool annotations. Every tool passes one to `add_tool` explicitly: there is no default, so a
@@ -66,11 +66,13 @@ TOOLS = (
             "Find foods in the owner's library by name/brand/alias words (case-insensitive) or by "
             "exact barcode. Returns up to 10 foods with per-100 g kcal/protein/fat/carbs, "
             "serving_g and verified. Call it before log for every item. Only when foods is "
-            "empty, it searches Open Food Facts (barcode, else name) and returns up to 10 "
-            "off_results (name, brand, barcode, per_100g, serving_g; no id): NOT saved, "
-            "save_food the one the owner confirms with source off and source_ref = its barcode. "
-            "An OFF value missing or impossible is null. OFF allows 10 searches and 15 barcode "
-            "reads a minute; over that, or OFF down, is an error: enter values from the label."
+            "empty, it searches Open Food Facts (the barcode; if that finds nothing and a query is "
+            "given, the name) and returns up to 10 off_results (name, brand, barcode, per_100g, "
+            "serving_g; no id): NOT saved, show them to the owner and save_food the one they "
+            "confirm with source off and source_ref = its barcode. An OFF value missing or "
+            "impossible is null: ask the owner for it from the label; no off_results: ask for "
+            "the label values. OFF allows 10 searches and 15 barcode reads a minute; over that, "
+            "or OFF down, is an error: enter values from the label."
         ),
     ),
     (

@@ -51,14 +51,9 @@ CookedWeight = Annotated[
     float | None,
     Field(**COOKED_WEIGHT_G.field_kwargs(), description="Weight of the whole cooked dish in grams"),
 ]
-OFF_FOUND = (
-    "Not in the library. off_results are Open Food Facts candidates, NOT saved: show them to "
-    'the owner and save_food the one they confirm, with source="off" and source_ref=its '
-    "barcode. A null nutrient is unknown in OFF: ask the owner for it from the label."
-)
-OFF_NOT_FOUND = (
-    "Not in the library or Open Food Facts: ask the owner for the values from the label."
-)
+# One short line each: the full rule is in find_food's description (server.TOOLS).
+OFF_FOUND = "off_results: Open Food Facts candidates, NOT saved; see find_food's description."
+OFF_NOT_FOUND = "Not in the library or Open Food Facts: ask the owner for the label values."
 DateArg = Annotated[
     str | None, Field(description='YYYY-MM-DD, "today" or "yesterday" (Kyiv); default today')
 ]
@@ -150,10 +145,8 @@ def find_food(
         foods = library.find_food(conn, query=query, barcode=barcode)
     if foods:
         return {"foods": foods}
-    # Library first (D2): Open Food Facts only when nothing is saved. A barcode wins over a
-    # query, as in the library.
-    client = off.client()
-    found = client.product(barcode) if barcode and barcode.strip() else client.search(query)
+    # Library first (D2): Open Food Facts only when nothing is saved.
+    found = off.CLIENT.find(query, barcode)
     return {"foods": [], "off_results": found, "note": OFF_FOUND if found else OFF_NOT_FOUND}
 
 
