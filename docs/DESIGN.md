@@ -96,7 +96,7 @@ Telegram-бот (етап C) ─────────────── ли�
 
 ## Деплой (етап B)
 
-Так само, як garmin-mcp (його `docs/DECISIONS.md` D8–D9 і `docs/deploy/hetzner.md`): Docker Compose з окремим вузлом Tailscale Funnel, bearer-токен, `GET /health` без даних, файлова система лише для читання, крім теки `/data`. Щоденний бекап бази командою `sqlite3 .backup` (не копіювати файл під час запису); копії — на VPS і періодично на Mac власника (D13).
+Так само, як garmin-mcp (його `docs/DECISIONS.md` D8–D9 і `docs/deploy/hetzner.md`): Docker Compose з окремим вузлом Tailscale Funnel, bearer-токен, `GET /health` без даних, файлова система лише для читання, крім теки `/data`. Щоденний бекап бази через backup API SQLite (не копіювати файл під час запису); копії — на VPS і, коли власник захоче, на Mac (D13, D15; «Бекап (B3)» нижче).
 
 ### Контейнери (B2)
 
@@ -106,6 +106,16 @@ Runbook для власника — [`deploy/hetzner.md`](./deploy/hetzner.md). 
 - [`deploy/docker/compose.yaml`](../deploy/docker/compose.yaml): проєкт і bridge-мережа `calories-mcp` (не `internal`: потрібні OFF і USDA), без `ports:`. Сервіс `tailscale` (сайдкар, `hostname: ts-calories-mcp`, вузол `calories-mcp`, `tag:calories-mcp`, Funnel за [`serve.json`](../deploy/docker/serve.json) на `http://calories-mcp:8000`) і сервіс `calories-mcp` (`read_only`, `tmpfs /tmp`, `cap_drop: ALL`, `no-new-privileges`, `TZ: Europe/Kyiv`, `CALORIES_MCP_DB=/data/calories.db`). Обидва — 256 МБ, `unless-stopped`, логи 3 × 10 МБ.
 - `/data` — bind **теки** `/var/lib/calories-mcp` (власник 10002, 700, `create_host_path: false`), а не файла: WAL кладе поряд `-wal` і `-shm`. Секрети — лише `env_file` `/etc/calories-mcp/env` (`CALORIES_MCP_TOKEN`, `USDA_FDC_API_KEY`) і `/etc/calories-mcp/tailscale.env` (`TS_AUTHKEY`).
 - Ці правила перевіряє `tests/test_deploy.py` (текстом, без YAML-парсера).
+
+### Бекап (B3)
+
+- Код — `src/calories_mcp/backup.py`, команда `calories-mcp-backup [--dir DIR] [--keep N]` (`[project.scripts]`). Джерело — та сама `CALORIES_MCP_DB` (`db.db_path()`); тека типово `<тека бази>/backups` (на VPS `/data/backups` = `/var/lib/calories-mcp/backups`), `--keep` типово 14. Нових змінних і залежностей немає.
+- Джерело відкривається лише для читання (`file:…?mode=ro`): без міграцій, без перемикання на WAL і без checkpoint, тож сам файл бази не змінюється (може лишитися порожній `-wal`/`-shm`). Немає файлу бази — помилка в stderr, код 1, нічого не створюється.
+- Копія — `sqlite3.Connection.backup` за один крок у транзакції читання: останній закомітований стан, навіть коли сервер пише; незакомітоване не потрапляє. Копія пишеться в тимчасовий файл (600) у теці бекапів, переводиться на `journal_mode=DELETE` (самодостатній файл без `-wal`), проходить `PRAGMA integrity_check` (не `ok` — тимчасовий файл видаляється, код 1) і атомарно (`os.replace`) перейменовується на `calories-YYYY-MM-DD.db` за київською датою. Повторний запуск того ж дня замінює файл дня. Нова тека — 700.
+- Ротація: лишаються `--keep` найновіших звичайних файлів з іменем рівно `calories-YYYY-MM-DD.db` (дата справжня); інші файли, теки й посилання не чіпаються, щойно записаний файл не видаляється ніколи.
+- Журнал — stderr: назва файлу, розмір, скільки видалено; вмісту щоденника немає.
+- На VPS — [`deploy/systemd/`](../deploy/systemd/): таймер `03:30 Europe/Kyiv` (`Persistent=true`, `RandomizedDelaySec=10min`) запускає `calories-mcp-backup.service` (`oneshot`, root): `docker compose … run --rm --no-deps --entrypoint calories-mcp-backup calories-mcp` — одноразовий контейнер з налаштуваннями сервісу `calories-mcp` (`read_only`, 10002, bind `/data`). Встановлення, забрати на Mac, відновлення — runbook, розділ 10.
+- Тести — `tests/test_backup.py` (копія, знімок під відкритою транзакцією запису, `integrity_check`, права, київська дата, ротація, відсутнє джерело, джерело не змінене) і юніти в `tests/test_deploy.py`.
 
 ### Режим HTTP (`calories-mcp --http`, B1)
 

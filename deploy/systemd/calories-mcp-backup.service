@@ -1,0 +1,22 @@
+# Daily backup of the calories-mcp database (B3, D15). Runbook: docs/deploy/hetzner.md, "Бекап (B3)".
+# Started by calories-mcp-backup.timer. Install (owner, on the VPS):
+#   sudo install -m 644 deploy/systemd/calories-mcp-backup.{service,timer} /etc/systemd/system/
+#
+# A one-off container of the calories-mcp service (`docker compose run --rm`), so it inherits that
+# service's config: image calories-mcp:local, user 10002:10002, read_only, tmpfs /tmp, cap_drop ALL,
+# no-new-privileges, the /var/lib/calories-mcp -> /data bind. `--no-deps` leaves the running
+# server and the tailscale sidecar alone; `--entrypoint` replaces `calories-mcp --http`, so nothing
+# listens. The copy lands in /var/lib/calories-mcp/backups (owner 10002, dir 700, files 600).
+# Runs as root because `deploy` is not in the docker group (see compose.yaml); no secrets here.
+
+[Unit]
+Description=calories-mcp database backup (B3)
+Documentation=https://github.com/qchera/calories-mcp/blob/main/docs/deploy/hetzner.md
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/calories-mcp
+ExecStart=/usr/bin/docker compose -f /opt/calories-mcp/deploy/docker/compose.yaml run --rm --no-deps --entrypoint calories-mcp-backup calories-mcp
+TimeoutStartSec=10min

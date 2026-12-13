@@ -1,4 +1,4 @@
-"""Checks of the Docker deploy files (B2), as plain text: no YAML parser is installed, and none is
+"""Checks of the deploy files (Docker, B2; systemd backup units, B3), as plain text: no YAML parser is installed, and none is
 added for this (CLAUDE.md: ask before adding a dependency). The reasons behind each setting are
 in the comments of deploy/docker/compose.yaml and in docs/deploy/hetzner.md."""
 
@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from calories_mcp import dates, db, remote, usda
+from calories_mcp import backup, dates, db, remote, usda
 
 ROOT = Path(__file__).parent.parent
 COMPOSE = ROOT / "deploy" / "docker" / "compose.yaml"
@@ -21,6 +21,9 @@ SERVE = json.loads((ROOT / "deploy" / "docker" / "serve.json").read_text())
 DOCKERFILE = (ROOT / "Dockerfile").read_text()
 DOCKERIGNORE = (ROOT / ".dockerignore").read_text()
 RUNBOOK = ROOT / "docs" / "deploy" / "hetzner.md"
+SYSTEMD = ROOT / "deploy" / "systemd"
+BACKUP_SERVICE = (SYSTEMD / "calories-mcp-backup.service").read_text()
+BACKUP_TIMER = (SYSTEMD / "calories-mcp-backup.timer").read_text()
 SERVER, SIDECAR = "calories-mcp", "tailscale"
 SERVICES = [SIDECAR, SERVER]
 
@@ -256,3 +259,68 @@ def test_the_runbook_never_puts_the_token_in_command_arguments():
         if in_argv.search(line)
     ]
     assert not offending, f"{RUNBOOK} passes the token in argv:\n" + "\n".join(offending)
+
+
+def unit_settings(text: str) -> dict[str, dict[str, list[str]]]:
+    """A systemd unit as {section: {key: [values]}}, without comments."""
+    sections: dict[str, dict[str, list[str]]] = {}
+    current = None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = sections.setdefault(line[1:-1], {})
+            continue
+        key, _, value = line.partition("=")
+        assert current is not None, f"setting outside a section: {line}"
+        current.setdefault(key.strip(), []).append(value.strip())
+    return sections
+
+
+def test_the_backup_service_runs_a_one_off_container_of_the_server_service():
+    """`docker compose run --rm` inherits the calories-mcp service's hardening and /data bind;
+    `--no-deps` leaves the server and the sidecar alone; the entrypoint is the backup, not the
+    HTTP server."""
+    service = unit_settings(BACKUP_SERVICE)["Service"]
+    compose = "/opt/calories-mcp/deploy/docker/compose.yaml"
+
+    assert service["Type"] == ["oneshot"]
+    assert service["WorkingDirectory"] == ["/opt/calories-mcp"]
+    assert service.get("User", ["root"]) == ["root"]
+    run = f"run --rm --no-deps --entrypoint {backup.PROG} {SERVER}"
+    assert service["ExecStart"] == [f"/usr/bin/docker compose -f {compose} {run}"]
+    assert SERVER in service_names(COMPOSE_TEXT)
+    assert (ROOT / compose.removeprefix("/opt/calories-mcp/")) == COMPOSE
+    assert "Requires=docker.service" in BACKUP_SERVICE
+    assert "After=docker.service" in BACKUP_SERVICE
+
+
+def test_the_backup_entrypoint_is_a_packaged_script():
+    pyproject = (ROOT / "pyproject.toml").read_text()
+
+    assert f'{backup.PROG} = "calories_mcp.backup:main"' in pyproject
+
+
+def test_the_backup_timer_runs_daily_in_kyiv_and_catches_up():
+    timer = unit_settings(BACKUP_TIMER)
+
+    (calendar,) = timer["Timer"]["OnCalendar"]
+    assert re.fullmatch(r"\*-\*-\* 0[0-9]:[0-5][0-9]:00 " + re.escape(str(dates.KYIV)), calendar)
+    assert timer["Timer"]["Persistent"] == ["true"]
+    assert timer["Timer"]["RandomizedDelaySec"]
+    assert timer["Install"]["WantedBy"] == ["timers.target"]
+    assert "Unit" not in timer["Timer"]  # the same-named .service is the default
+
+
+@pytest.mark.parametrize("text", [BACKUP_SERVICE, BACKUP_TIMER], ids=["service", "timer"])
+def test_the_backup_units_hold_no_secrets(text):
+    """No secret names or values, no env files: the one-off container gets compose's env_file."""
+    body = without_comments(text)
+
+    for name in (remote.TOKEN_ENV, usda.KEY_ENV, "TS_AUTHKEY", "tskey-"):
+        assert name not in text, name
+    assert not re.search(
+        r"^\s*(Environment|EnvironmentFile|LoadCredential|SetCredential)=", body, re.MULTILINE
+    )
+    assert "/etc/calories-mcp" not in body

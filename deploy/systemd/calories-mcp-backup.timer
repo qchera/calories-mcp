@@ -1,0 +1,20 @@
+# Starts calories-mcp-backup.service once a day (B3, D15). Runbook: docs/deploy/hetzner.md.
+#   sudo systemctl enable --now calories-mcp-backup.timer
+#
+# 03:30 Kyiv time whatever the server's own time zone: the zone suffix is part of OnCalendar=
+# (man systemd.time; `systemd-analyze calendar` in systemd 255, Ubuntu 24.04, gives 01:30 UTC in
+# winter and 00:30 UTC in summer), plus up to 10 minutes' random delay. The backup file is named
+# by the Kyiv date at run time, so at 03:30 it holds the whole previous day. Persistent=true: a
+# run missed while the server was off happens right after boot.
+
+[Unit]
+Description=Daily calories-mcp database backup (B3)
+Documentation=https://github.com/qchera/calories-mcp/blob/main/docs/deploy/hetzner.md
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Europe/Kyiv
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

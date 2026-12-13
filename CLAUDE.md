@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Personal calorie tracker as an MCP server: the owner logs what they ate through Claude (mostly from the phone), and the server keeps a personal food library and diary in SQLite and reports macros (kcal, protein, fat, carbs) per item and per day/week. Part of the owner's Claude "Health" project, next to `~/PycharmProjects/garmin-mcp` — reuse its approaches (uv, ruff, pytest, MCP SDK, Docker, bearer token, error mapping), never import or mix its code.
 
-Status: Stage A done: library, diary, recipes, OFF, USDA.
+Status: Stages A and B done: library, diary, recipes, OFF, USDA; HTTP server on the VPS with daily backups. Next: stage C (Telegram bot).
 
 ## Commands
 
@@ -17,6 +17,7 @@ uv run ruff format .                          # format
 uv run calories-mcp                           # run the server over stdio
 uv run calories-mcp --http                    # run over Streamable HTTP (needs CALORIES_MCP_TOKEN, D12)
 uv run calories-mcp-token                     # print a new random bearer token
+uv run calories-mcp-backup                    # back up CALORIES_MCP_DB to <db dir>/backups, keep 14 (B3)
 sudo docker compose -f deploy/docker/compose.yaml up -d --build   # on the VPS only (owner): docs/deploy/hetzner.md
 ```
 

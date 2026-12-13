@@ -1,6 +1,6 @@
 # Етап B: сервер на VPS Hetzner (`realbaza`) у Docker Compose
 
-Runbook для задачі B2 ([`docs/BACKLOG.md`](../BACKLOG.md)) за рішенням D4 ([`docs/DECISIONS.md`](../DECISIONS.md)): `calories-mcp --http` працює в Docker на наявному VPS Hetzner (`realbaza`, Ubuntu 24.04, x86) поряд із продом сайту РеалБази і garmin-mcp. Назовні сервер виводить **окремий вузол Tailscale** `calories-mcp` через Tailscale Funnel (публічний HTTPS від Tailscale). Підхід той самий, що в garmin-mcp (його `docs/deploy/hetzner.md`), з власними назвами, UID і теками.
+Runbook для задач B2 і B3 ([`docs/journal/backlog-closed.md`](../journal/backlog-closed.md)) за рішеннями D4 і D15 ([`docs/DECISIONS.md`](../DECISIONS.md)): `calories-mcp --http` працює в Docker на наявному VPS Hetzner (`realbaza`, Ubuntu 24.04, x86) поряд із продом сайту РеалБази і garmin-mcp. Назовні сервер виводить **окремий вузол Tailscale** `calories-mcp` через Tailscale Funnel (публічний HTTPS від Tailscale). Підхід той самий, що в garmin-mcp (його `docs/deploy/hetzner.md`), з власними назвами, UID і теками.
 
 Образ і Compose зібрано й перевірено локально на Mac 13.12.2026 (див. «Що перевірено локально»). Живий деплой на сервері ще не робився; чого не вдалося перевірити — позначено **«не перевірено»**.
 
@@ -157,7 +157,7 @@ sudo install -d -o 10002 -g 10002 -m 700 /var/lib/calories-mcp
 sudo ls -ld /var/lib/calories-mcp               # drwx------ 10002 10002
 ```
 
-Створити **до** запуску: `compose.yaml` не дає Docker створити її самому. База `calories.db` з'явиться тут під час першого запиту до інструмента. Бекап бази — окрема задача B3; до неї копій немає.
+Створити **до** запуску: `compose.yaml` не дає Docker створити її самому. База `calories.db` з'явиться тут під час першого запиту до інструмента. Щоденні копії лягають у підтеку `backups` — розділ 10.
 
 ## 6. Запуск
 
@@ -244,7 +244,7 @@ sudo docker image prune -f                          # лише dangling-обра
 sudo docker builder prune -f --filter until=168h    # build cache, старший за тиждень
 ```
 
-Жодних `docker system prune -a` і `docker volume prune` (див. «Головні правила»). Оновлення образу Tailscale — новий тег `tailscale/tailscale:v…` у `compose.yaml` через PR, потім те саме `up -d`; стан вузла лишається у volume.
+Жодних `docker system prune -a` і `docker volume prune` (див. «Головні правила»). Бекапів ці команди не зачіпають: копії — звичайні файли в `/var/lib/calories-mcp/backups`, а не образ чи volume. Якщо в PR змінилися `deploy/systemd/*`, після `git pull` ще раз виконайте `install` і `daemon-reload` з розділу 10.1: у `/etc/systemd/system` лежать копії, а не посилання. Оновлення образу Tailscale — новий тег `tailscale/tailscale:v…` у `compose.yaml` через PR, потім те саме `up -d`; стан вузла лишається у volume.
 
 ### Ротація токена доступу
 
@@ -269,18 +269,96 @@ sudo docker builder prune -f --filter until=168h    # build cache, старши�
 | `note` у `find_food` про збій OFF або USDA | Тимчасово (503, ліміт OFF 10 пошуків/хв) — повторити пізніше; постійно з сервера — можливо, IP дата-центру блокують: сказати агенту |
 | Вузол просить авторизацію знову | Зник volume `calories-mcp_tailscale-state`: новий ключ (крок 1.3) у `tailscale.env`, `up -d`; старий вузол видалити в адмінці |
 
-## 10. Відкат
+## 10. Бекап (B3)
+
+Рішення D15: раз на добу systemd-таймер запускає одноразовий контейнер із тим самим образом (`docker compose run --rm`), і `calories-mcp-backup` копіює базу через backup API SQLite у `/var/lib/calories-mcp/backups` (у контейнері — `/data/backups`). Лежать 14 останніх щоденних копій `calories-YYYY-MM-DD.db` (дата — київська), старші видаляються; інших файлів у теці скрипт не чіпає. Пакет `sqlite3` на сервер не потрібен.
+
+- [`deploy/systemd/calories-mcp-backup.service`](../../deploy/systemd/calories-mcp-backup.service) — `Type=oneshot`, від root (`deploy` не в групі `docker`): `docker compose -f /opt/calories-mcp/deploy/docker/compose.yaml run --rm --no-deps --entrypoint calories-mcp-backup calories-mcp`. Контейнер успадковує налаштування сервісу `calories-mcp` (`read_only`, `user 10002`, `cap_drop: ALL`, bind `/data`), `--no-deps` не чіпає ні сервер, ні `tailscale`, нічого не слухає. `env_file` сервісу Compose передає й сюди (так влаштований `run`), але скрипт змінних з токеном не читає й не логує.
+- [`deploy/systemd/calories-mcp-backup.timer`](../../deploy/systemd/calories-mcp-backup.timer) — `OnCalendar=*-*-* 03:30:00 Europe/Kyiv` (03:30 за Києвом незалежно від часового поясу сервера; взимку це 01:30 UTC, влітку 00:30 UTC), `RandomizedDelaySec=10min`, `Persistent=true` (пропущений через вимкнений сервер запуск відбудеться одразу після старту).
+- Копія — узгоджений знімок останнього закомітованого стану, навіть коли сервер саме пише; файл самодостатній (журнал `DELETE`, `-wal` не потрібен), перевірений `PRAGMA integrity_check`; тека 700, файли 600, власник 10002. Повторний запуск того ж дня замінює файл цього дня. Саму базу скрипт відкриває лише для читання й не мігрує.
+
+### 10.1. Встановити таймер (один раз)
+
+```bash
+cd /opt/calories-mcp && git pull --ff-only
+command -v docker                                   # /usr/bin/docker — шлях з ExecStart
+sudo install -m 644 deploy/systemd/calories-mcp-backup.service deploy/systemd/calories-mcp-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now calories-mcp-backup.timer
+systemctl list-timers calories-mcp-backup.timer     # NEXT — найближчі 03:30–03:40 за Києвом
+```
+
+Перший запуск вручну, не чекаючи ночі (`start` для `oneshot` чекає, поки копія не буде готова):
+
+```bash
+sudo systemctl start calories-mcp-backup.service
+journalctl -u calories-mcp-backup.service -n 20     # calories-mcp-backup: wrote calories-YYYY-MM-DD.db (… bytes) in /data/backups; removed 0 old backup(s)
+sudo ls -la /var/lib/calories-mcp/backups           # drwx------ 10002 10002 .; -rw------- 10002 10002 calories-YYYY-MM-DD.db
+```
+
+| Перевірка | Як | Очікувано |
+|---|---|---|
+| Таймер увімкнено | `systemctl is-enabled calories-mcp-backup.timer`; `systemctl list-timers calories-mcp-backup.timer` | `enabled`; є NEXT |
+| Копія зроблена | `journalctl` вище | рядок `wrote … removed …`, код виходу 0 (`systemctl status calories-mcp-backup.service` → `status=0/SUCCESS`) |
+| Сервер не зачеплено | `… ps` | `calories-mcp` `Up (healthy)`, як і до бекапу; одноразового контейнера `…-run-…` немає |
+| Логи без даних | `journalctl -u calories-mcp-backup.service` | лише назва файлу, розмір, кількість видалених; ні токена, ні назв продуктів |
+
+Поряд з `calories.db` після бекапу можуть лишитися порожні `calories.db-wal` і `calories.db-shm`, якщо їх не було: з'єднання лише для читання їх створює, але не видаляє. Це нормально, сервер їх використає.
+
+Розмір: 14 копій бази; база мала (на старті — 64 КБ). Місце на `/` перевіряйте, як у кроці 0.
+
+### 10.2. Забрати копії на Mac (вручну, коли захочете)
+
+Фонового агента на Mac немає (D15). Копії належать `10002` і лежать у теці 700, тож `deploy` прочитати їх напряму не може — читає `sudo tar` на сервері, а розпаковує `tar` на Mac:
+
+```bash
+mkdir -p -m 700 ~/Backups/calories-mcp          # поза будь-яким репозиторієм
+ssh deploy@realbaza 'sudo tar -C /var/lib/calories-mcp/backups -cf - .' | tar -xf - -C ~/Backups/calories-mcp
+ls -la ~/Backups/calories-mcp                   # calories-YYYY-MM-DD.db, права 600
+```
+
+Команда працює, лише якщо `sudo` на сервері не питає пароль: без терміналу (`ssh -t` тут не можна — він зіпсує потік `tar`) запит пароля не з'явиться. Перевірка: `ssh deploy@realbaza sudo -n true && echo ok`. Чи так налаштовано для `deploy` — **не перевірено**. На Mac старі копії не видаляються самі — прибирайте вручну, коли захочете. Копії — особисті дані: не в git, не в спільні теки.
+
+Перевірити копію на Mac (необов'язково): `sqlite3 ~/Backups/calories-mcp/calories-YYYY-MM-DD.db 'PRAGMA integrity_check'` → `ok`.
+
+### 10.3. Відновлення з копії
+
+1. Спершу збережіть поточний стан окремо (працює, поки сервер іде; тека `before-restore` ротацією не чіпається):
+
+   ```bash
+   cd /opt/calories-mcp
+   … run --rm --no-deps --entrypoint calories-mcp-backup calories-mcp --dir /data/before-restore
+   ```
+
+2. Виберіть копію: `sudo ls -la /var/lib/calories-mcp/backups`.
+3. Зупиніть сервер, покладіть копію на місце бази, приберіть старі `-wal`/`-shm` (вони від старої бази й зіпсували б відновлену), запустіть:
+
+   ```bash
+   … stop calories-mcp
+   sudo install -o 10002 -g 10002 -m 600 /var/lib/calories-mcp/backups/calories-YYYY-MM-DD.db /var/lib/calories-mcp/calories.db
+   sudo rm -f /var/lib/calories-mcp/calories.db-wal /var/lib/calories-mcp/calories.db-shm
+   … start calories-mcp
+   … ps                                            # calories-mcp (healthy)
+   ```
+
+4. У Claude: «що я їв <дата>» (`get_day`) — записи на дату копії мають бути на місці.
+
+Копія з Mac відновлюється так само, тільки спершу її треба покласти на сервер (`scp` у домашню теку `deploy`, потім `sudo install …` звідти й видалити файл із домашньої теки).
+
+## 11. Відкат
 
 ```bash
 cd /opt/calories-mcp && … down          # з -v — ще й стерти стан вузла Tailscale
 ```
 
-Далі в адмінці Tailscale: Machines → `calories-mcp` → Remove; за бажанням — прибрати `tag:calories-mcp` і його `nodeAttrs` з політики. База в `/var/lib/calories-mcp` лишається: це особисті дані, їх не видаляти без окремого рішення власника. Сайт і garmin-mcp відкат не зачіпає: окремий проєкт Compose, окрема мережа, окремий вузол.
+Далі в адмінці Tailscale: Machines → `calories-mcp` → Remove; за бажанням — прибрати `tag:calories-mcp` і його `nodeAttrs` з політики. База в `/var/lib/calories-mcp` лишається: це особисті дані, їх не видаляти без окремого рішення власника.
+
+Прибрати лише таймер бекапу: `sudo systemctl disable --now calories-mcp-backup.timer`, `sudo rm /etc/systemd/system/calories-mcp-backup.service /etc/systemd/system/calories-mcp-backup.timer`, `sudo systemctl daemon-reload`. Теку `/var/lib/calories-mcp/backups` і копії на Mac це не зачіпає: це теж особисті дані, вони не видаляються без рішення власника; `… down` (і з `-v`) їх не видаляє — це bind-тека, не volume. Сайт і garmin-mcp відкат не зачіпає: окремий проєкт Compose, окрема мережа, окремий вузол.
 
 ## Після деплою
 
 - У репозиторії realbaza (`docs/HOSTING.md`) дописати, що на сервері живе calories-mcp: `/opt/calories-mcp`, `/etc/calories-mcp`, `/var/lib/calories-mcp`, проєкт Compose `calories-mcp`, вузол `calories-mcp` (`tag:calories-mcp`, Funnel), UID 10002. Він **тримає дані на сервері** (щоденник у SQLite): після відновлення сервера з нуля база повертається лише з бекапу (B3). Оновити копію політики `deploy/tailscale-policy.hujson` (тег і `nodeAttrs`). Робиться окремою гілкою і PR **у тому репозиторії** і лише на прохання власника.
-- B3 (щоденний бекап бази) — окрема задача; до неї база існує в одному примірнику.
+- B3 (щоденний бекап бази) у репозиторії є (розділ 10). Поки власник не встановив таймер (10.1), база існує в одному примірнику; після — 14 щоденних копій на сервері й ті, що власник забрав на Mac (10.2).
 
 ## Що перевірено локально (13.12.2026, Mac, Docker 29.10.1)
 
@@ -291,7 +369,10 @@ cd /opt/calories-mcp && … down          # з -v — ще й стерти ст�
 - Запуск з `--read-only --tmpfs /tmp --cap-drop ALL --no-new-privileges --user 10002:10002`: `healthy`, `/health` 200, `/mcp` без токена 401, `tools/list` — 11, `get_day` відповідає; база в режимі WAL, під час з'єднання поряд `-wal` і `-shm`; `uid=10002`; запис поза `/data` і `/tmp` — `Read-only file system`; у логах токена немає.
 - Копія `compose.yaml` (тимчасові файли змінних, назва проєкту `calories-b2-test`): `config` валідний; обидва контейнери `Up`, `calories-mcp` `healthy`, PORTS порожньо, `PortBindings` `{}`; з `tailscale` `getent hosts calories-mcp` → IP сервера (не свій), `http://calories-mcp:8000/health` → 200, `/mcp` → 401; логи обох `{json-file map[max-file:3 max-size:10m]}`, `unless-stopped`, 256 МБ. Усе прибрано `down -v`.
 - Сам Funnel, вхід вузла в tailnet, OFF і USDA з IP Hetzner і телефон локально **не перевірялися** (немає ключа Tailscale; це кроки 6–8 на сервері).
+- Бекап (B3, 13.12.2026, деталі — [`docs/journal/feat-b3-daily-backup.md`](../journal/feat-b3-daily-backup.md)): `docker run --read-only --user 10002:10002 … --entrypoint calories-mcp-backup` під час роботи сервера (і з відкритою транзакцією запису) зробив `calories-YYYY-MM-DD.db` (файл 600, тека 700); другий контейнер на копії дав `get_day` за два дні байт у байт як живий сервер; форма `docker compose run --rm --no-deps --entrypoint calories-mcp-backup calories-mcp` зі scratch-копією `compose.yaml` працює, контейнер `read_only`, `10002:10002`, `cap_drop ALL`, `no-new-privileges`, bind `/data`, `restart: no`, без портів. Юніти перевірено `systemd-analyze verify` і `systemd-analyze calendar` у `ubuntu:24.04` (systemd 255). Сам таймер на сервері — **не перевірено** (ставить власник, 10.1).
 
 ## Джерела
+
+Бекап (B3): backup API у Python — https://docs.python.org/3.12/library/sqlite3.html#sqlite3.Connection.backup ; часовий пояс в `OnCalendar=` — `man systemd.time` (розділ «Calendar Events», приклади `daily UTC`, `weekly Pacific/Auckland`), `Persistent=` і `RandomizedDelaySec=` — `man systemd.timer`.
 
 Ті самі, що в runbook garmin-mcp (перевірено 12.12.2026): параметри контейнера Tailscale https://tailscale.com/docs/features/containers/docker/docker-params ; Docker Compose із сайдкаром https://tailscale.com/kb/1453/quick-guide-docker ; Funnel https://tailscale.com/kb/1223/funnel ; auth keys https://tailscale.com/docs/features/access-control/auth-keys ; uv у Docker https://docs.astral.sh/uv/guides/integration/docker/ ; custom connectors https://support.claude.com/en/articles/11175166-about-custom-connectors-remote-mcp-servers .
