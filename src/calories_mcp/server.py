@@ -3,9 +3,9 @@
 `calories-mcp` runs it over stdio. No tools are registered yet; later tasks register each one
 in `build_server()` through `add_tool`, which requires its annotations explicitly (no default).
 
-Errors: a tool raises `CaloriesError` for a failure the model or the user can act on, and its
-message reaches the model as a tool error. Any other exception is a crash: the SDK shows the
-model only "Error executing tool <name>".
+Errors: a tool raises `calories_mcp.errors.CaloriesError` for a failure the model or the user
+can act on, and its message reaches the model as a tool error. Any other exception is a crash:
+the SDK shows the model only "Error executing tool <name>".
 
 Logging goes to stderr only: stdout is the MCP protocol channel, and anything printed there
 breaks the client connection. `MCPServer()` itself configures the root logger with a stderr
@@ -16,7 +16,6 @@ from collections.abc import Callable
 from typing import Any
 
 from mcp.server import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 SERVER_NAME = "calories-mcp"
@@ -35,13 +34,6 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_wo
 WRITES_LOCAL_DB = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
 )
-
-
-class CaloriesError(ToolError):
-    """A domain error the model or the user can act on; its message reaches the model.
-
-    A `ToolError` subclass, so the SDK reports it as an `is_error` result with this message.
-    """
 
 
 def add_tool(
