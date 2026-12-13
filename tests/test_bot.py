@@ -4,6 +4,7 @@ network (`conftest.no_network`)."""
 
 import json
 import logging
+import signal
 import sqlite3
 from contextlib import closing
 from datetime import date, timedelta
@@ -402,6 +403,35 @@ def test_main_starts_the_bot_with_a_valid_env(
 
     (made,) = started
     assert made.chat_id == OWNER and made.db_path == tmp_db
+
+
+def test_sigterm_stops_the_bot_cleanly_closing_the_client(
+    good_env, monkeypatch, tmp_db, restore_http_log_levels, caplog
+):
+    """In the container the bot is PID 1, and PID 1 ignores a signal with default handling, so
+    without a handler `docker compose stop` waits 10 s and SIGKILLs it (exit 137) and
+    `api.close()` never runs (PR #12 review, round 2). The handler is called here directly,
+    from inside `run()` as a real signal would be: the default SIGTERM would kill pytest."""
+    caplog.set_level(logging.INFO, logger="calories_mcp.bot")
+    previous = signal.getsignal(signal.SIGTERM)
+    closed = []
+    monkeypatch.setattr(bot.TelegramApi, "close", lambda self: closed.append(self))
+
+    def run(self):
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler), f"no SIGTERM handler installed: {handler!r}"
+        handler(signal.SIGTERM, None)  # what the signal does in the blocking long poll
+        pytest.fail("the handler must interrupt run()")
+
+    monkeypatch.setattr(bot.Bot, "run", run)
+    try:
+        bot.main()  # returns normally: exit code 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    assert len(closed) == 1
+    stops = [r.getMessage() for r in caplog.records if "stopped" in r.getMessage()]
+    assert stops == [f"{bot.PROG} stopped (SIGTERM)"]
 
 
 # --- 6. the token never reaches a log ------------------------------------------------------

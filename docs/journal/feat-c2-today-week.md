@@ -89,3 +89,14 @@
 Перевірки: `uv run pytest` — 533 passed (було 527: +3 `test_bot.py` нові тести, +2 параметри, +1 `test_deploy.py`); `uv run ruff check .`, `uv run ruff format --check .` — чисто.
 
 Не перевірено: версія Compose на VPS (власник — runbook 12.0, `sudo docker compose version` ≥ 2.24); справжній `run --rm --no-deps` бекапу без `telegram.env` (локально перевірено лише `config`, ширше збирання образу в scratch-копії не робилось).
+
+## Рев'ю PR #12, раунд 2 (code-review medium, 14.12.2026)
+
+| Знахідка | Тест | До виправлення | Після | Статус |
+| --- | --- | --- | --- | --- |
+| Бот у контейнері — PID 1 (exec-форма `entrypoint`), ядро не доставляє PID 1 сигнал зі стандартною обробкою, а `main()` ловив лише `KeyboardInterrupt` → кожен `docker compose stop` / `up -d --force-recreate bot` чекав 10 с і вбивав SIGKILL (код 137), `finally: api.close()` не виконувався. Виправлення в коді: `main()` ставить `signal.signal(SIGTERM, stop_on_sigterm)`, обробник кидає `Terminated(KeyboardInterrupt)` → той самий шлях, що Ctrl+C: рядок `calories-mcp-bot stopped (SIGTERM)`, `api.close()`, код 0. `init: true` не додано: з обробником у коді він нічого не дає (бот не породжує дочірніх процесів, яких треба збирати) | `test_sigterm_stops_the_bot_cleanly_closing_the_client` (у підміненому `run()` перевіряє, що обробник SIGTERM встановлено, і викликає його напряму — справжній сигнал зі стандартною обробкою вбив би pytest; попередній обробник відновлюється) | впав: `AssertionError: no SIGTERM handler installed: <Handlers.SIG_DFL: 0>` | `main()` повертається (код 0), `close()` викликано один раз, у журналі рівно один рядок `calories-mcp-bot stopped (SIGTERM)` | виправлено |
+| Перевірка справжнім сигналом (scratch-скрипт: `main()` з вигаданим токеном, `run()` блокується на `recv()` сокета, `kill -TERM`) | — | — | `calories-mcp-bot stopped (SIGTERM)`, `closed`, код 0, 0,10 с після сигналу | так |
+
+Перевірки: `uv run pytest` — 534 passed (було 533, +1 тест); `uv run ruff check .`, `uv run ruff format --check .` — чисто.
+
+Не перевірено: справжній `docker compose stop bot` (бот як PID 1 у контейнері, час зупинки) — локально процес не був PID 1; логіка обробника та сама, але сам виміряний час у контейнері — за власником на VPS.

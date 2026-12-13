@@ -43,6 +43,7 @@ the offset is already past it, so it is not replayed after a restart (no crash l
 import logging
 import os
 import re
+import signal
 import sqlite3
 import sys
 import time
@@ -421,8 +422,20 @@ class Bot:
             self.step()
 
 
+class Terminated(KeyboardInterrupt):
+    """Raised by `stop_on_sigterm`: a SIGTERM stops the bot the way Ctrl+C does."""
+
+
+def stop_on_sigterm(_signum: int, _frame: object) -> None:
+    """In the container the bot is PID 1, and the kernel drops a signal with default handling
+    for PID 1, so without this `docker compose stop` waits 10 s and SIGKILLs it (exit 137).
+    Raised in the main thread, it interrupts the blocking long poll or a backoff sleep."""
+    raise Terminated
+
+
 def main() -> None:
-    """`calories-mcp-bot`: check the env, then poll forever. Exits 2 on a bad config."""
+    """`calories-mcp-bot`: check the env, then poll forever. Exits 2 on a bad config; SIGTERM
+    or Ctrl+C: one log line, the HTTP client closed, exit 0."""
     try:
         token = load_token()
         chat_id = load_chat_id()
@@ -434,9 +447,10 @@ def main() -> None:
     )
     quiet_http_logs()
     api = TelegramApi(token)
+    signal.signal(signal.SIGTERM, stop_on_sigterm)
     try:
         Bot(api, chat_id, db.db_path()).run()
-    except KeyboardInterrupt:
-        pass
+    except KeyboardInterrupt as stop:
+        log.info("%s stopped (%s)", PROG, "SIGTERM" if isinstance(stop, Terminated) else "SIGINT")
     finally:
         api.close()
