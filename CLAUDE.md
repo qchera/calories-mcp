@@ -18,6 +18,7 @@ uv run calories-mcp                           # run the server over stdio
 uv run calories-mcp --http                    # run over Streamable HTTP (needs CALORIES_MCP_TOKEN, D12)
 uv run calories-mcp-token                     # print a new random bearer token
 uv run calories-mcp-backup                    # back up CALORIES_MCP_DB to <db dir>/backups, keep 14 (B3)
+uv run calories-mcp-bot                       # Telegram bot /today, /week (needs CALORIES_MCP_TELEGRAM_TOKEN and _CHAT_ID, D16)
 sudo docker compose -f deploy/docker/compose.yaml up -d --build   # on the VPS only (owner): docs/deploy/hetzner.md
 ```
 

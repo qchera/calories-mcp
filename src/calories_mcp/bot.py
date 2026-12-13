@@ -1,0 +1,418 @@
+"""The Telegram bot (stage C, D6, D16): `calories-mcp-bot` shows the diary as tables.
+
+Read-only: it never writes to the database and uses no LLM (D6). Commands from the owner's chat:
+`/today` (today's items, Kyiv date) and `/week` (the 7 days ending today, with averages); any
+other message from the owner gets a short help. A message from any other chat gets no reply and
+no API call at all; only a one-line "ignored" log without its text or sender.
+
+Transport (D16): the Bot API directly over httpx2, no bot library. Long polling with
+`getUpdates` (`timeout=POLL_TIMEOUT_S`, `allowed_updates=["message"]`); `offset` moves past
+every update received, answered or not, so nothing is redelivered. Replies are
+`sendRichMessage` with `blocks` (heading, paragraph, table), not Markdown: food names go into
+`RichText` as they are, with nothing to escape. `setMyCommands` once at start (its failure is
+only logged).
+
+Numbers are exactly what `diary.get_day` / `diary.get_week` return (already one decimal);
+display only formats them with one decimal (`fmt`), dot separator. A nutrient that is `None`
+shows as "—", never 0. Portions (a recipe logged by portions has no grams) show as "N порц.".
+
+The database (`CALORIES_MCP_DB`) is opened read-only (`file:…?mode=ro`, as in `backup.py`) and
+fresh for each command, so new entries show at once; no migrations.
+
+Env: `CALORIES_MCP_TELEGRAM_TOKEN` (the bot token) and `CALORIES_MCP_TELEGRAM_CHAT_ID` (the
+owner's chat id, an integer). Missing or invalid: a message on stderr naming the variable, never
+its value, and exit code 2 (like `remote.py`).
+
+The token is part of every request URL (`/bot<token>/<method>`), so it must never reach a log:
+- the httpx2/httpcore2 loggers (which log request URLs at INFO/DEBUG) are set to WARNING;
+- an HTTP failure is logged by its exception type or HTTP status only, never `str(error)`, the
+  request or the URL (httpx2 errors may carry the URL), and is re-raised `from None`.
+
+Errors never stop the loop: a network error, timeout, 5xx or unreadable answer is logged and
+retried after `BACKOFF_S`; 429 waits `retry_after`; 409 (another getUpdates or a webhook)
+waits `CONFLICT_BACKOFF_S`. 401 from `getUpdates` means the token was revoked: exit 1.
+"""
+
+import logging
+import os
+import re
+import sqlite3
+import sys
+import time
+from collections.abc import Callable
+from contextlib import closing
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import httpx2
+
+from calories_mcp import dates, db, diary
+from calories_mcp.external import USER_AGENT
+from calories_mcp.library import MACROS
+
+PROG = "calories-mcp-bot"
+TOKEN_ENV = "CALORIES_MCP_TELEGRAM_TOKEN"
+CHAT_ID_ENV = "CALORIES_MCP_TELEGRAM_CHAT_ID"
+API_URL = "https://api.telegram.org"
+POLL_TIMEOUT_S = 50
+# The read timeout must outlast the long poll; connecting and sending are quick.
+HTTP_TIMEOUT = httpx2.Timeout(10.0, read=POLL_TIMEOUT_S + 15)
+BACKOFF_S = 5.0
+CONFLICT_BACKOFF_S = 30.0
+MAX_RETRY_AFTER_S = 300.0
+# A bot token as BotFather issues it: "<bot id>:<secret>".
+_TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{30,}")
+_CHAT_ID = re.compile(r"-?[0-9]+")
+HTTP_LOGGERS = ("httpx2", "httpcore2", "httpx", "httpcore")
+
+COMMANDS = [
+    {"command": "today", "description": "Сьогодні: що з'їдено, КБЖВ і сума"},
+    {"command": "week", "description": "Тиждень: суми по днях і середні"},
+]
+HELP = "Команди: /today — що з'їдено сьогодні, /week — підсумок за 7 днів."
+WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд")
+MACRO_HEADERS = ("ккал", "Б", "Ж", "В")
+NULL = "—"
+
+log = logging.getLogger("calories_mcp.bot")
+
+
+class ConfigError(Exception):
+    """The bot cannot start; the message names the env var, never its value."""
+
+
+def load_token() -> str:
+    """CALORIES_MCP_TELEGRAM_TOKEN without whitespace at either end, shaped like
+    `<digits>:<secret>`; ConfigError otherwise (no value in the message)."""
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    if not token:
+        raise ConfigError(f"{TOKEN_ENV} is not set: put the bot token from @BotFather there.")
+    if not _TOKEN.fullmatch(token):
+        raise ConfigError(
+            f"{TOKEN_ENV} does not look like a bot token from @BotFather "
+            "(<digits>:<letters, digits, _ or ->)."
+        )
+    return token
+
+
+def load_chat_id() -> int:
+    """CALORIES_MCP_TELEGRAM_CHAT_ID as an integer; ConfigError otherwise."""
+    raw = os.environ.get(CHAT_ID_ENV, "").strip()
+    if not raw:
+        raise ConfigError(f"{CHAT_ID_ENV} is not set: put the owner's Telegram chat id there.")
+    if not _CHAT_ID.fullmatch(raw) or int(raw) == 0:
+        raise ConfigError(f"{CHAT_ID_ENV} must be an integer chat id.")
+    return int(raw)
+
+
+def quiet_http_logs() -> None:
+    """httpx2 logs every request URL at INFO, and the URL holds the token (module docstring)."""
+    for name in HTTP_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+# --- Bot API -----------------------------------------------------------------------------
+
+
+class TelegramUnavailable(Exception):
+    """No usable answer (network, timeout, 5xx, unreadable); the message has no URL."""
+
+
+class TelegramError(Exception):
+    """The Bot API answered `ok: false`: its error code and description (no URL)."""
+
+    def __init__(self, code: int, description: str, retry_after: float | None = None) -> None:
+        super().__init__(f"HTTP {code}: {description}")
+        self.code = code
+        self.description = description
+        self.retry_after = retry_after
+
+
+class TelegramApi:
+    """`call(method, payload)` → the `result` of a Bot API method. `transport` is for tests."""
+
+    def __init__(self, token: str, transport: httpx2.BaseTransport | None = None) -> None:
+        quiet_http_logs()
+        self._http = httpx2.Client(
+            base_url=f"{API_URL}/bot{token}",
+            headers={"User-Agent": USER_AGENT},
+            timeout=HTTP_TIMEOUT,
+            transport=transport,
+        )
+
+    def call(self, method: str, payload: dict[str, Any]) -> Any:
+        try:
+            response = self._http.post(f"/{method}", json=payload)
+        except httpx2.TimeoutException:
+            raise TelegramUnavailable(f"{method}: timeout") from None
+        except httpx2.HTTPError as error:
+            raise TelegramUnavailable(f"{method}: {type(error).__name__}") from None
+        if response.status_code >= 500:
+            raise TelegramUnavailable(f"{method}: HTTP {response.status_code}")
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise TelegramUnavailable(f"{method}: unreadable answer (HTTP {response.status_code})")
+        if data.get("ok") is True:
+            return data.get("result")
+        code = data.get("error_code")
+        parameters = data.get("parameters")
+        retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
+        raise TelegramError(
+            code if isinstance(code, int) else response.status_code,
+            str(data.get("description") or "")[:200],
+            float(retry_after) if isinstance(retry_after, int | float) else None,
+        )
+
+
+# --- Rich message blocks -----------------------------------------------------------------
+
+
+def fmt(value: float | None) -> str:
+    """A number as shown: one decimal (what get_day/get_week return), "—" when unknown."""
+    return NULL if value is None else f"{value:.1f}"
+
+
+def bold(text: str) -> dict[str, Any]:
+    return {"type": "bold", "text": text}
+
+
+def cell(
+    text: str | None, *, align: str = "right", header: bool = False, strong: bool = False
+) -> dict[str, Any]:
+    """A table cell; `text=None` is an invisible cell (Bot API: text omitted)."""
+    out: dict[str, Any] = {"align": align, "valign": "middle"}
+    if text is not None:
+        out["text"] = bold(text) if strong else text
+    if header:
+        out["is_header"] = True
+    return out
+
+
+def heading(text: str) -> dict[str, Any]:
+    return {"type": "heading", "text": text, "size": 2}
+
+
+def paragraph(text: str) -> dict[str, Any]:
+    return {"type": "paragraph", "text": text}
+
+
+def table(cells: list[list[dict[str, Any]]]) -> dict[str, Any]:
+    return {
+        "type": "table",
+        "cells": cells,
+        "is_bordered": True,
+        "is_striped": True,
+        "is_compact": True,
+    }
+
+
+def day_label(day: date) -> str:
+    return day.strftime("%d.%m.%Y")
+
+
+def amount(entry: dict[str, Any]) -> str:
+    """Grams, or portions for a recipe logged by portions (it has no grams)."""
+    if entry["grams"] is None and entry.get("portions") is not None:
+        return f"{entry['portions']:g} порц."
+    return fmt(entry["grams"])
+
+
+def today_blocks(day: dict[str, Any]) -> list[dict[str, Any]]:
+    """`/today` from `diary.get_day`: a table of the items and a bold totals row."""
+    title = f"Сьогодні, {day_label(date.fromisoformat(day['date']))}"
+    if not day["entries"]:
+        return [paragraph(f"{title}: записів ще немає.")]
+    header = [
+        cell("Продукт", align="left", header=True),
+        cell("г", header=True),
+        *(cell(name, header=True) for name in MACRO_HEADERS),
+    ]
+    rows = [
+        [
+            cell(entry["name"], align="left"),
+            cell(amount(entry)),
+            *(cell(fmt(entry[field])) for field in MACROS),
+        ]
+        for entry in day["entries"]
+    ]
+    totals = day["totals"]
+    total_row = [
+        cell("Разом", align="left", strong=True),
+        cell(None),
+        *(cell(fmt(totals[field]), strong=True) for field in MACROS),
+    ]
+    blocks = [heading(title), table([header, *rows, total_row])]
+    if totals["incomplete"]:
+        blocks.append(
+            paragraph(
+                f"{NULL} — невідомо; у сумі лише відомі значення "
+                f"(позицій з невідомим: {totals['incomplete']})."
+            )
+        )
+    return blocks
+
+
+def week_blocks(week: dict[str, Any]) -> list[dict[str, Any]]:
+    """`/week` from `diary.get_week`: one row per day and a bold averages row."""
+    start, end = date.fromisoformat(week["start"]), date.fromisoformat(week["end"])
+    title = f"Тиждень {start.strftime('%d.%m')}–{day_label(end)}"
+    average = week["average"]
+    if not average["days_with_entries"]:
+        return [paragraph(f"{title}: записів немає.")]
+    header = [cell("День", align="left", header=True)]
+    header += [cell(name, header=True) for name in MACRO_HEADERS]
+    rows = []
+    for day in week["days"]:
+        when = date.fromisoformat(day["date"])
+        label = f"{WEEKDAYS[when.weekday()]} {when.strftime('%d.%m')}"
+        rows.append([cell(label, align="left"), *(cell(fmt(day[field])) for field in MACROS)])
+    average_row = [
+        cell("Середнє", align="left", strong=True),
+        *(cell(fmt(average[field]), strong=True) for field in MACROS),
+    ]
+    note = f"Середнє — за дні із записами: {average['days_with_entries']}."
+    if average["days_incomplete"]:
+        note += f" Днів із невідомими значеннями ({NULL}): {average['days_incomplete']}."
+    return [heading(title), table([header, *rows, average_row]), paragraph(note)]
+
+
+# --- The bot -----------------------------------------------------------------------------
+
+
+def command_of(text: str) -> str | None:
+    """ "/today", "/today@my_bot", "/TODAY extra" → "today"; not a command → None."""
+    first = text.strip().split(maxsplit=1)[0] if text.strip() else ""
+    if not first.startswith("/"):
+        return None
+    return first[1:].split("@", 1)[0].lower()
+
+
+class Bot:
+    """One owner, one database; `step()` is one poll with its error handling."""
+
+    def __init__(
+        self,
+        api: TelegramApi,
+        chat_id: int,
+        db_path: Path,
+        today: Callable[[], date] = dates.today,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.api = api
+        self.chat_id = chat_id
+        self.db_path = db_path
+        self.today = today
+        self.sleep = sleep
+        self.offset: int | None = None
+
+    def connect(self) -> sqlite3.Connection:
+        """A read-only connection (`mode=ro`): no migration, no write can succeed."""
+        uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=db.BUSY_TIMEOUT_S)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def reply_blocks(self, text: str) -> list[dict[str, Any]]:
+        command = command_of(text)
+        if command not in ("today", "week"):
+            return [paragraph(HELP)]
+        if not self.db_path.is_file():
+            return [paragraph("Щоденника ще немає: жодного запису.")]
+        try:
+            with closing(self.connect()) as conn:
+                if command == "today":
+                    return today_blocks(diary.get_day(conn, self.today()))
+                return week_blocks(diary.get_week(conn, self.today()))
+        except sqlite3.Error as error:
+            log.warning("reading the diary failed: %s", type(error).__name__)
+            return [paragraph("Не вдалося прочитати щоденник; спробуйте пізніше.")]
+
+    def send(self, blocks: list[dict[str, Any]]) -> None:
+        payload = {"chat_id": self.chat_id, "rich_message": {"blocks": blocks}}
+        try:
+            self.api.call("sendRichMessage", payload)
+        except (TelegramError, TelegramUnavailable) as error:
+            log.warning("sendRichMessage failed: %s", error)
+
+    def handle(self, update: dict[str, Any]) -> None:
+        message = update.get("message")
+        if not isinstance(message, dict):
+            return
+        chat = message.get("chat")
+        if not isinstance(chat, dict) or chat.get("id") != self.chat_id:
+            log.info("ignored an update from another chat")
+            return
+        text = message.get("text")
+        self.send(self.reply_blocks(text if isinstance(text, str) else ""))
+
+    def poll(self) -> None:
+        """One getUpdates; every update moves the offset past it, then is handled."""
+        payload: dict[str, Any] = {"timeout": POLL_TIMEOUT_S, "allowed_updates": ["message"]}
+        if self.offset is not None:
+            payload["offset"] = self.offset
+        updates = self.api.call("getUpdates", payload)
+        for update in updates if isinstance(updates, list) else []:
+            if not isinstance(update, dict) or not isinstance(update.get("update_id"), int):
+                continue
+            self.offset = max(self.offset or 0, update["update_id"] + 1)
+            self.handle(update)
+
+    def step(self) -> None:
+        """`poll()`, with errors logged and waited out; exits 1 on 401 (token revoked)."""
+        try:
+            self.poll()
+        except TelegramUnavailable as error:
+            log.warning("Telegram unavailable (%s); retrying in %g s", error, BACKOFF_S)
+            self.sleep(BACKOFF_S)
+        except TelegramError as error:
+            if error.code == 401:
+                log.error("Telegram rejected the bot token (401): check %s", TOKEN_ENV)
+                raise SystemExit(1) from None
+            if error.code == 409:
+                log.error(
+                    "getUpdates conflict (409): another bot process polls with this token, "
+                    "or a webhook is set; retrying in %g s",
+                    CONFLICT_BACKOFF_S,
+                )
+                self.sleep(CONFLICT_BACKOFF_S)
+            elif error.code == 429 and error.retry_after:
+                log.warning("rate limited (429); waiting %g s", error.retry_after)
+                self.sleep(min(error.retry_after, MAX_RETRY_AFTER_S))
+            else:
+                log.warning("getUpdates failed (%s); retrying in %g s", error, BACKOFF_S)
+                self.sleep(BACKOFF_S)
+
+    def start(self) -> None:
+        """Register the command menu; a failure is logged, the bot runs anyway."""
+        try:
+            self.api.call("setMyCommands", {"commands": COMMANDS})
+        except (TelegramError, TelegramUnavailable) as error:
+            log.warning("setMyCommands failed: %s", error)
+
+    def run(self) -> None:
+        self.start()
+        log.info("%s started; polling Telegram", PROG)
+        while True:
+            self.step()
+
+
+def main() -> None:
+    """`calories-mcp-bot`: check the env, then poll forever. Exits 2 on a bad config."""
+    try:
+        token = load_token()
+        chat_id = load_chat_id()
+    except ConfigError as error:
+        print(f"{PROG}: {error}", file=sys.stderr)
+        raise SystemExit(2) from None
+    logging.basicConfig(
+        level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(levelname)s %(message)s"
+    )
+    bot = Bot(TelegramApi(token), chat_id, db.db_path())
+    try:
+        bot.run()
+    except KeyboardInterrupt:
+        pass
