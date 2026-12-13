@@ -77,7 +77,7 @@ TOOLS = (
             "missing or impossible is null: ask the owner for it from the label; no results: "
             "ask for the label values. A source that fails or hits its rate limit (OFF: 10 "
             "searches and 15 barcode reads a minute) is named in note while the other's "
-            "results are still shown; the only source asked failing is an error: enter values "
+            "results are still shown; every source asked failing is an error: enter values "
             "from the label."
         ),
     ),

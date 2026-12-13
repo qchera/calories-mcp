@@ -5,9 +5,9 @@ import socket
 
 import httpx2
 import pytest
-from helpers import install_off, install_usda
+from helpers import install_off
 
-from calories_mcp import db
+from calories_mcp import db, usda
 
 
 @pytest.fixture(autouse=True)
@@ -64,14 +64,9 @@ def failing_off_client(monkeypatch):
     install_off(monkeypatch, unexpected_off_request)
 
 
-def unexpected_usda_request(request: httpx2.Request) -> httpx2.Response:
-    raise AssertionError(f"unexpected USDA request: {request.url.path}")
-
-
 @pytest.fixture(autouse=True)
-def failing_usda_client(monkeypatch):
-    """The process-wide USDA client: not configured (no key, whatever the owner's environment
-    holds) and on a transport that fails the test if it is called anyway; USDA tests install
-    their own stub with a fake key (`install_usda`, tests/helpers.py)."""
-    monkeypatch.delenv("USDA_FDC_API_KEY", raising=False)
-    install_usda(monkeypatch, unexpected_usda_request, api_key=None)
+def usda_not_configured(monkeypatch):
+    """No process-wide USDA client (not configured), whatever key the owner's environment
+    held at import; USDA tests install their own stub with a fake key (`install_usda`,
+    tests/helpers.py)."""
+    monkeypatch.setattr(usda, "CLIENT", None)

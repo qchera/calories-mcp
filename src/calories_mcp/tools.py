@@ -14,10 +14,9 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from calories_mcp import db, diary, library, off, recipes, usda
+from calories_mcp import db, diary, external, library, off, recipes, usda
 from calories_mcp.dates import parse_date
 from calories_mcp.diary import LogItem
-from calories_mcp.errors import CaloriesError
 from calories_mcp.library import (
     COOKED_WEIGHT_G,
     GRAMS,
@@ -148,32 +147,19 @@ def find_food(
         return {"foods": foods}
     # Library first (D2): the outside sources only when nothing is saved. Open Food Facts by
     # the library's rule; USDA by name only, and only with a key (D11).
-    by_name = query is not None and bool(query.strip())
-    result: dict[str, Any] = {"foods": []}
-    notes: list[str] = []
-    errors: list[CaloriesError] = []
-    try:
-        result["off_results"] = off.CLIENT.find(query, barcode)
-    except CaloriesError as error:
-        if not (by_name and usda.CLIENT.configured):
-            raise  # The only source asked: its error is the answer, as before USDA.
-        result["off_results"] = []
-        errors.append(error)
-    if by_name and not usda.CLIENT.configured:
-        notes.append(usda.NOT_CONFIGURED)
-    elif by_name:
-        try:
-            result["usda_results"] = usda.CLIENT.search(query)
-        except CaloriesError as error:
-            if errors:  # Both sources failed: nothing to show.
-                raise CaloriesError(f"{errors[0]}. {error}") from None
-            result["usda_results"] = []
-            errors.append(error)
-    found = result["off_results"] or result.get("usda_results")
+    by_name = bool(query and query.strip())
+    off_client, usda_client = off.CLIENT, usda.CLIENT
+    sources = [external.Source("off_results", off.SERVICE, lambda: off_client.find(query, barcode))]
+    if by_name and usda_client is not None:
+        sources.append(
+            external.Source("usda_results", usda.SERVICE, lambda: usda_client.search(query))
+        )
+    results, notes = external.search_all(sources)
+    found = any(results.values())
     notes.insert(0, FOUND if found else NOT_FOUND)
-    notes.extend(f"{error} (the other source's results are shown)." for error in errors)
-    result["note"] = " ".join(notes)
-    return result
+    if by_name and usda_client is None and not found:
+        notes.append(usda.NOT_CONFIGURED)
+    return {"foods": [], **results, "note": " ".join(notes)}
 
 
 def save_recipe(

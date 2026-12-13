@@ -26,7 +26,7 @@ from typing import Any
 import httpx2
 
 from calories_mcp.errors import CaloriesError
-from calories_mcp.external import TIMEOUT_S, USER_AGENT, RateLimiter, number, text
+from calories_mcp.external import RateLimiter, get, http_client, json_object, number, text
 from calories_mcp.library import MACROS, NUTRIENT_RANGES, SERVING_G, round1
 from calories_mcp.text import normalize_barcode
 
@@ -43,7 +43,6 @@ NUTRIMENT_KEYS = {
     "fat": "fat_100g",
     "carbs": "carbohydrates_100g",
 }
-UNAVAILABLE = "Open Food Facts is unavailable ({reason}); try later or enter values from the label"
 
 
 def product_out(product: dict[str, Any]) -> dict[str, Any]:
@@ -83,12 +82,7 @@ class OffClient:
         transport: httpx2.BaseTransport | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._http = httpx2.Client(
-            base_url=BASE_URL,
-            headers={"User-Agent": USER_AGENT},
-            timeout=TIMEOUT_S,
-            transport=transport,
-        )
+        self._http = http_client(BASE_URL, transport)
         self.searches = RateLimiter(SEARCHES_PER_MINUTE, "searches", service=SERVICE, clock=clock)
         self.product_reads = RateLimiter(
             PRODUCT_READS_PER_MINUTE, "product reads", service=SERVICE, clock=clock
@@ -120,10 +114,10 @@ class OffClient:
         if not (barcode.isascii() and barcode.isdigit()):
             return None
         self.product_reads.acquire()
-        response = self._get(f"/api/v2/product/{barcode}", {"fields": FIELDS})
+        response = get(self._http, f"/api/v2/product/{barcode}", {"fields": FIELDS}, SERVICE)
         if response.status_code == 404:
             return None
-        data = _json(response)
+        data = json_object(response, SERVICE)
         if data is None or data.get("status") != 1 or not isinstance(data.get("product"), dict):
             return None
         return {**product_out(data["product"]), "barcode": barcode}
@@ -139,36 +133,11 @@ class OffClient:
             "page_size": SEARCH_LIMIT,
             "fields": FIELDS,
         }
-        data = _json(self._get("/cgi/search.pl", params))
+        data = json_object(get(self._http, "/cgi/search.pl", params, SERVICE), SERVICE)
         products = data.get("products") if data else None
         if not isinstance(products, list):
             return []
         return [product_out(p) for p in products[:SEARCH_LIMIT] if isinstance(p, dict)]
-
-    def _get(self, path: str, params: dict[str, Any]) -> httpx2.Response:
-        """The answer; a timeout, network error or 5xx is a `CaloriesError`."""
-        try:
-            response = self._http.get(path, params=params)
-        except httpx2.TimeoutException:
-            raise CaloriesError(
-                UNAVAILABLE.format(reason=f"no answer in {TIMEOUT_S:g} s")
-            ) from None
-        except httpx2.HTTPError as error:
-            raise CaloriesError(UNAVAILABLE.format(reason=type(error).__name__)) from None
-        if response.status_code >= 500:
-            raise CaloriesError(UNAVAILABLE.format(reason=f"HTTP {response.status_code}"))
-        return response
-
-
-def _json(response: httpx2.Response) -> dict[str, Any] | None:
-    """The JSON object of a 200 answer; another status is a `CaloriesError`."""
-    if response.status_code != 200:
-        raise CaloriesError(f"Open Food Facts answered HTTP {response.status_code}")
-    try:
-        data = response.json()
-    except ValueError:
-        raise CaloriesError(UNAVAILABLE.format(reason="unreadable answer")) from None
-    return data if isinstance(data, dict) else None
 
 
 # The process-wide client: one set of rate limiters for every tool call. Tests replace it.
