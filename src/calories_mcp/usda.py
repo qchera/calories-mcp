@@ -14,7 +14,8 @@ with `save_food(..., source="usda", source_ref=fdc_id)`.
 - Timeouts, network errors, 5xx and unreadable answers are a `CaloriesError` asking to try
   later or enter the values from the label; no retry.
 - Energy: nutrient 1008 (Energy, kcal); Foundation foods often have only the Atwater energies,
-  2048 (specific factors) then 2047 (general factors). Protein 1003, fat 1004, carbs 1005 (by
+  2048 (specific factors) then 2047 (general factors); an energy with no usable value (none, not
+  a number, out of bounds) falls through to the next id. Protein 1003, fat 1004, carbs 1005 (by
   difference). A nutrient missing, in another unit or outside the input bounds is `None`.
 """
 
@@ -59,7 +60,8 @@ def _nutrients(food: dict[str, Any]) -> dict[int, dict[str, Any]]:
 
 
 def _value(nutrients: dict[int, dict[str, Any]], field: str) -> float | None:
-    """The first of the field's nutrient ids present in its unit, within the input bounds."""
+    """The first of the field's nutrient ids in its unit with a number within the input
+    bounds; an id with no value, a non-number or one out of bounds falls through to the next."""
     unit_name, nutrient_ids = NUTRIENTS[field]
     for nutrient_id in nutrient_ids:
         entry = nutrients.get(nutrient_id)
@@ -68,7 +70,9 @@ def _value(nutrients: dict[int, dict[str, Any]], field: str) -> float | None:
         unit = entry.get("unitName")
         if not isinstance(unit, str) or unit.upper() != unit_name:
             continue
-        return number(entry.get("value"), NUTRIENT_RANGES[field])
+        value = number(entry.get("value"), NUTRIENT_RANGES[field])
+        if value is not None:
+            return value
     return None
 
 

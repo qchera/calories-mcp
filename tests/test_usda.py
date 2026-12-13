@@ -241,6 +241,24 @@ def test_search_maps_every_result():
 
 
 @pytest.mark.parametrize(
+    "energy_kcal",
+    [{}, {"value": None}, {"value": "n/a"}, {"value": 5000}],
+    ids=["no-value", "null", "not-a-number", "out-of-range"],
+)
+def test_unusable_energy_falls_back_to_the_next_id(energy_kcal):
+    """1008 present in kcal but unusable: the Atwater energy (2048) is used, not null."""
+    food = {
+        "fdcId": 1,
+        "foodNutrients": [
+            {"nutrientId": 1008, "unitName": "KCAL", **energy_kcal},
+            {"nutrientId": 2048, "unitName": "KCAL", "value": 58.2},
+        ],
+    }
+
+    assert usda.food_out(food)["per_100g"]["kcal"] == 58.2
+
+
+@pytest.mark.parametrize(
     ("food", "expected"),
     [
         ({"fdcId": 1, "description": " Rice ", "foodNutrients": None}, ("Rice", "1")),
