@@ -53,7 +53,7 @@ sudo docker system df                     # образи / контейнери 
 free -m                                   # пам'ять: стовпець available
 sudo docker stats --no-stream             # скільки займають сайт і garmin-mcp
 sudo journalctl --disk-usage              # розмір системних журналів
-sudo docker compose version               # потрібен Compose v2
+sudo docker compose version               # потрібен Compose v2.24 або новіший (розділ 12.0)
 curl -sS -o /dev/null -w '%{http_code}\n' https://world.openfoodfacts.org/   # будь-який HTTP-код = з'єднання є
 curl -sS -o /dev/null -w '%{http_code}\n' https://api.nal.usda.gov/          # так само
 ```
@@ -365,16 +365,25 @@ cd /opt/calories-mcp && … down          # з -v — ще й стерти ст�
 
 ## 12. Telegram-бот (C2)
 
-Рішення D6 і D16: бот `calories-mcp-bot` показує `/today` і `/week` таблицями й нічого не записує. Він сам опитує Telegram (long polling, `getUpdates`), тож вхідних з'єднань, портів і Funnel у нього немає — лише вихідні запити до `api.telegram.org`. Відповідає тільки на chat id власника; повідомлення з інших чатів лишаються без відповіді.
+Рішення D6 і D16: бот `calories-mcp-bot` показує `/today` і `/week` таблицями й нічого не записує. Він сам опитує Telegram (long polling, `getUpdates`), тож вхідних з'єднань, портів і Funnel у нього немає — лише вихідні запити до `api.telegram.org`. Відповідає тільки на chat id власника — його приватного чату з ботом; повідомлення з інших чатів лишаються без відповіді.
 
 - Сервіс `bot` у [`compose.yaml`](../../deploy/docker/compose.yaml): той самий образ `calories-mcp:local`, `entrypoint: ["calories-mcp-bot"]`, той самий захист, що в `calories-mcp` (`read_only`, `10002:10002`, `cap_drop: ALL`, `no-new-privileges`, логи 3 × 10 МБ, `TZ: Europe/Kyiv`, `unless-stopped`), власна bridge-мережа `calories-mcp-bot` — до сервера й сайдкара доступу немає. HEALTHCHECK образу вимкнено: він опитує `/health` сервера, а бот нічого не слухає; тож у `… ps` біля `bot` немає `(healthy)` — це очікувано.
 - `/data` — той самий bind `/var/lib/calories-mcp`, доступний для запису: базу бот відкриває лише для читання (`mode=ro`), але SQLite у режимі WAL і такому з'єднанню потрібен файл `calories.db-shm` (без нього — створити). Сам файл бази бот не змінює.
 - Секрети — окремий файл `/etc/calories-mcp/telegram.env` (`CALORIES_MCP_TELEGRAM_TOKEN`, `CALORIES_MCP_TELEGRAM_CHAT_ID`): токена бота немає в середовищі MCP-сервера, а bearer-токена й ключа USDA — у бота.
+- Цей файл у `compose.yaml` необов'язковий (`env_file` з `required: false`, потрібен Compose ≥ 2.24): Compose читає `env_file` усіх сервісів проєкту перед будь-якою командою, тож обов'язковий файл, якого немає, зламав би й нічний бекап (`run --rm --no-deps … calories-mcp`, розділ 10), і `up` сервера. Без файлу ламається лише бот: він виходить з кодом 2 і називає відсутню змінну, Docker його перезапускає по колу (видно в `… logs bot` і `… ps`: `Restarting (2)`); сервер і бекапи працюють як раніше.
+
+### 12.0. Версія Compose (на сервері)
+
+```bash
+sudo docker compose version                     # Docker Compose version v2.24.0 або новіша
+```
+
+Старіша за 2.24 не розуміє `path:`/`required:` у `env_file` і відмовиться читати `compose.yaml` — тоді спершу оновіть Compose тим способом, яким на сервер ставили Docker (з apt-репозиторію Docker це пакет `docker-compose-plugin`), а вже потім `git pull`.
 
 ### 12.1. Токен і chat id (на Mac)
 
 1. Токен бота — від @BotFather (бот той самий, що в перевірці C1, або новий: `/newbot`). Збережіть у менеджер паролів (запис «calories-mcp telegram bot token»).
-2. Chat id власника — ціле число. Якщо його немає з C1: напишіть боту будь-що з телефона, потім на Mac (до запуску бота на сервері: поки він опитує, `getUpdates` відповідає 409):
+2. Chat id власника — додатне ціле число: id вашого приватного чату з ботом. Id групи чи каналу (від'ємний) бот не приймає (код 2): він перевіряє лише чат, тож у групі щоденник прочитав би кожен її учасник. Якщо його немає з C1: напишіть боту будь-що з телефона, потім на Mac (до запуску бота на сервері: поки він опитує, `getUpdates` відповідає 409):
 
 ```bash
 read -s T            # окремою командою: вставте токен бота, Enter
@@ -433,11 +442,12 @@ cd /opt/calories-mcp && git pull --ff-only
 
 | Симптом | Що робити |
 |---|---|
-| `bot` перезапускається з кодом 2 | У `telegram.env` немає змінної або вона непридатна (токен не вигляду `<цифри>:<секрет>`, chat id не ціле число) — `… logs bot` називає змінну (значення там не буде) |
+| `bot` перезапускається з кодом 2 | У `telegram.env` немає змінної або вона непридатна (токен не вигляду `<цифри>:<секрет>`, chat id не додатне ціле число, зокрема від'ємний id групи) або самого `telegram.env` немає (12.2) — `… logs bot` називає змінну (значення там не буде) |
 | `bot` виходить з кодом 1, у логах `Telegram rejected the bot token (401)` | Токен відкликано або вставлено не той — новий токен, як у «Ротації» |
 | У логах `getUpdates conflict (409)` | Цим токеном опитує ще хтось (наприклад, `uv run calories-mcp-bot` на Mac) або задано webhook — зупиніть інший процес; бот сам повторює кожні 30 с |
 | `Telegram unavailable (…)` | Мережа чи Telegram тимчасово; бот повторює кожні 5 с. Постійно — `curl -sS -o /dev/null -w '%{http_code}\n' https://api.telegram.org/` з хоста |
-| Бот відповідає «Не вдалося прочитати щоденник» | `… logs bot` (тип помилки); права теки — як для `unable to open database file` у розділі 9 |
+| Бот відповідає «Не вдалося прочитати щоденник» | `… logs bot` (тип помилки, наприклад `PermissionError` чи `OperationalError`); права теки — як для `unable to open database file` у розділі 9 |
+| У логах `handling an update failed: <тип>` | Несподівана помилка на одному повідомленні; бот її пропустив і працює далі (те саме повідомлення не повториться). Повторюється — тип помилки з логу в задачу |
 | Бот мовчить на `/today` | Не той chat id у `telegram.env` (у логах `ignored an update from another chat`) — chat id з 12.1 |
 
 ## Після деплою

@@ -7,6 +7,7 @@ import logging
 import sqlite3
 from contextlib import closing
 from datetime import date, timedelta
+from pathlib import Path
 
 import httpx2
 import pytest
@@ -348,7 +349,7 @@ def run_main_expecting_exit(monkeypatch, capsys) -> tuple[int, str]:
         ),
         *(
             (bot.CHAT_ID_ENV, value)
-            for value in [None, "", "abc", "12.5", "0", "1e5", "42 43"]
+            for value in [None, "", "abc", "12.5", "0", "1e5", "42 43", "-100123", "-5"]
         ),
     ],
 )  # fmt: skip
@@ -371,10 +372,24 @@ def test_a_missing_or_invalid_env_var_exits_2_without_printing_it(
 
 def test_valid_env_is_accepted_with_whitespace_trimmed(monkeypatch):
     monkeypatch.setenv(bot.TOKEN_ENV, f" {TOKEN}\n")
-    monkeypatch.setenv(bot.CHAT_ID_ENV, " -100123 ")
+    monkeypatch.setenv(bot.CHAT_ID_ENV, f" {OWNER} ")
 
     assert bot.load_token() == TOKEN
-    assert bot.load_chat_id() == -100123
+    assert bot.load_chat_id() == OWNER
+
+
+def test_a_group_chat_id_is_rejected_because_every_member_could_read_the_diary(
+    good_env, monkeypatch, capsys
+):
+    """Negative ids are groups and channels; `handle` checks only the chat, so only the
+    owner's private chat (a positive id) is accepted (PR #12 review)."""
+    monkeypatch.setenv(bot.CHAT_ID_ENV, "-1001234567890")
+
+    code, err = run_main_expecting_exit(monkeypatch, capsys)
+
+    assert code == 2
+    assert bot.CHAT_ID_ENV in err and "private chat" in err
+    assert "1234567890" not in err
 
 
 def test_main_starts_the_bot_with_a_valid_env(
@@ -455,6 +470,57 @@ def test_errors_back_off_and_do_not_stop_the_loop(make_bot, telegram):
     made.step()
 
     assert made.sleeps == [bot.BACKOFF_S, 7.0, bot.CONFLICT_BACKOFF_S]
+
+
+class UnreadablePath(type(Path())):
+    """A path whose `is_file` fails as on a /data with the wrong owner or mode (Python 3.12
+    ignores only ENOENT, ENOTDIR, EBADF and ELOOP there)."""
+
+    def is_file(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+
+def test_an_unreadable_data_dir_gets_the_could_not_read_reply_and_the_loop_goes_on(
+    diary_day, make_bot, telegram, tmp_db, caplog
+):
+    made = make_bot()
+    made.db_path = UnreadablePath(tmp_db)
+    telegram.updates.append([message(5, "/today")])
+
+    made.step()
+    telegram.updates.append([message(6, "привіт")])
+    made.step()
+
+    first, second = telegram.sent()
+    assert kinds(first) == ["paragraph"]
+    assert plain(block(first, "paragraph")["text"]) == bot.READ_FAILED
+    assert plain(block(second, "paragraph")["text"]) == bot.HELP
+    assert "PermissionError" in caplog.text and "Permission denied" not in caplog.text
+    assert made.offset == 7
+    assert made.sleeps == []
+
+
+def test_an_unexpected_handler_error_is_logged_by_type_and_the_loop_goes_on(
+    diary_day, make_bot, telegram, caplog, monkeypatch
+):
+    def broken(conn, day):
+        raise RuntimeError(f"detail with {TOKEN}")
+
+    description, _, blocks = bot.HANDLERS["today"]
+    monkeypatch.setitem(bot.HANDLERS, "today", (description, broken, blocks))
+    made = make_bot()
+    telegram.updates.append([message(20, "/today"), message(21, "/week")])
+
+    made.step()  # must not raise
+    made.step()
+
+    assert made.offset == 22
+    polls = [body for method, body in telegram.calls if method == "getUpdates"]
+    assert polls[1]["offset"] == 22
+    (sent,) = telegram.sent()  # /week, after the failed /today, is still answered
+    assert plain(block(sent, "heading")["text"]).startswith("Тиждень")
+    assert "RuntimeError" in caplog.text
+    assert "detail" not in caplog.text and SECRET not in caplog.text
 
 
 def test_a_failed_send_still_advances_the_offset(diary_day, make_bot, telegram):

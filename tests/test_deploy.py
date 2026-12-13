@@ -109,8 +109,20 @@ def test_no_secret_values_in_compose():
     ]
     # Its own file: the bot token is not in the MCP server's environment (compose.yaml).
     assert block_lines(key_block(service_block(BOT), "env_file")) == [
-        "- /etc/calories-mcp/telegram.env"
+        "- path: /etc/calories-mcp/telegram.env",
+        "  required: false",
     ]
+
+
+def test_only_the_bots_env_file_is_optional():
+    """Compose loads every service's env_file before acting on one, and a missing required file
+    fails every command of the project, the nightly backup's `run --rm --no-deps` included
+    (PR #12 review). So telegram.env is `required: false` (Compose >= 2.24): without it only the
+    bot exits 2 naming the variable. The server's and the sidecar's files stay required."""
+    assert "required: false" in key_block(service_block(BOT), "env_file")
+    for name in (SERVER, SIDECAR):
+        assert "required" not in key_block(service_block(name), "env_file"), name
+    assert "2.24" in service_block(BOT)  # the comment names the Compose version it needs
 
 
 @pytest.mark.parametrize("name", SERVICES)

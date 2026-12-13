@@ -131,8 +131,14 @@ services:
       - calories-mcp-bot
     # A separate file, not /etc/calories-mcp/env: the bot token stays out of the MCP server's
     # environment, and the bearer token and USDA key stay out of the bot's.
+    # Optional (`required: false`, needs Compose >= 2.24): Compose loads every service's
+    # env_file before acting on one, so a missing required file would break every command of
+    # the project, the nightly backup's `run --rm --no-deps calories-mcp` and the server's
+    # `up` included. Without the file only the bot fails: it exits 2 naming the missing
+    # variable, and the restart loop shows in `docker compose logs bot`.
     env_file:
-      - /etc/calories-mcp/telegram.env
+      - path: /etc/calories-mcp/telegram.env
+        required: false
     environment:
       CALORIES_MCP_DB: /data/calories.db
       # The bot computes "today" in Europe/Kyiv in code; TZ keeps log timestamps in step.

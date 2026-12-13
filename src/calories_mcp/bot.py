@@ -20,8 +20,10 @@ The database (`CALORIES_MCP_DB`) is opened read-only (`file:…?mode=ro`, as in 
 fresh for each command, so new entries show at once; no migrations.
 
 Env: `CALORIES_MCP_TELEGRAM_TOKEN` (the bot token) and `CALORIES_MCP_TELEGRAM_CHAT_ID` (the
-owner's chat id, an integer). Missing or invalid: a message on stderr naming the variable, never
-its value, and exit code 2 (like `remote.py`).
+owner's private chat id, a positive integer). A negative id (a group or channel) is refused: the
+owner check looks only at the chat, so every member of a group could read the diary. Missing or
+invalid: a message on stderr naming the variable, never its value, and exit code 2 (like
+`remote.py`).
 
 The token is part of every request URL (`/bot<token>/<method>`), so it must never reach a log:
 - the httpx2/httpcore2 loggers (which log request URLs at INFO/DEBUG) are set to WARNING in
@@ -31,7 +33,11 @@ The token is part of every request URL (`/bot<token>/<method>`), so it must neve
 
 Errors never stop the loop: a network error, timeout, 5xx or unreadable answer is logged and
 retried after `BACKOFF_S`; 429 waits `retry_after`; 409 (another getUpdates or a webhook)
-waits `CONFLICT_BACKOFF_S`. 401 from `getUpdates` means the token was revoked: exit 1.
+waits `CONFLICT_BACKOFF_S`. 401 from `getUpdates` means the token was revoked: exit 1. A
+database or file-system error (`sqlite3.Error`, `OSError`, e.g. `/data` with the wrong owner)
+gets the `READ_FAILED` reply. Any other exception while handling one update is logged by its
+type name only (never `str(error)`, which may hold anything) and the next update is handled:
+the offset is already past it, so it is not replayed after a restart (no crash loop).
 """
 
 import logging
@@ -64,13 +70,14 @@ CONFLICT_BACKOFF_S = 30.0
 MAX_RETRY_AFTER_S = 300.0
 # A bot token as BotFather issues it: "<bot id>:<secret>".
 _TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{30,}")
-_CHAT_ID = re.compile(r"-?[0-9]+")
+_CHAT_ID = re.compile(r"[0-9]+")
 HTTP_LOGGERS = ("httpx2", "httpcore2", "httpx", "httpcore")
 
 HELP = "Команди: /today — що з'їдено сьогодні, /week — підсумок за 7 днів."
 WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд")
 MACRO_HEADERS = ("ккал", "Б", "Ж", "В")
 NULL = "—"
+READ_FAILED = "Не вдалося прочитати щоденник; спробуйте пізніше."
 
 log = logging.getLogger("calories_mcp.bot")
 
@@ -90,12 +97,16 @@ def load_token() -> str:
 
 
 def load_chat_id() -> int:
-    """CALORIES_MCP_TELEGRAM_CHAT_ID as an integer; ConfigError otherwise."""
+    """CALORIES_MCP_TELEGRAM_CHAT_ID as a positive integer (the owner's private chat);
+    ConfigError otherwise, also for a group or channel id (negative)."""
     raw = os.environ.get(CHAT_ID_ENV, "").strip()
     if not raw:
         raise ConfigError(f"{CHAT_ID_ENV} is not set: put the owner's Telegram chat id there.")
     if not _CHAT_ID.fullmatch(raw) or int(raw) == 0:
-        raise ConfigError(f"{CHAT_ID_ENV} must be an integer chat id.")
+        raise ConfigError(
+            f"{CHAT_ID_ENV} must be the positive id of the owner's private chat with the bot "
+            "(a group or channel id is not accepted: every member could read the diary)."
+        )
     return int(raw)
 
 
@@ -326,14 +337,14 @@ class Bot:
         if command not in HANDLERS:
             return [paragraph(HELP)]
         _, read, blocks = HANDLERS[command]
-        if not self.db_path.is_file():
-            return [paragraph("Щоденника ще немає: жодного запису.")]
         try:
+            if not self.db_path.is_file():
+                return [paragraph("Щоденника ще немає: жодного запису.")]
             with closing(self.connect()) as conn:
                 return blocks(read(conn, self.today()))
-        except sqlite3.Error as error:
+        except (sqlite3.Error, OSError) as error:
             log.warning("reading the diary failed: %s", type(error).__name__)
-            return [paragraph("Не вдалося прочитати щоденник; спробуйте пізніше.")]
+            return [paragraph(READ_FAILED)]
 
     def send(self, blocks: list[dict[str, Any]]) -> None:
         payload = {"chat_id": self.chat_id, "rich_message": {"blocks": blocks}}
@@ -354,7 +365,8 @@ class Bot:
         self.send(self.reply_blocks(text if isinstance(text, str) else ""))
 
     def poll(self) -> None:
-        """One getUpdates; every update moves the offset past it, then is handled."""
+        """One getUpdates; every update moves the offset past it, then is handled. An
+        unexpected error in one update is logged by type only; the next one is handled."""
         payload: dict[str, Any] = {"timeout": POLL_TIMEOUT_S, "allowed_updates": ["message"]}
         if self.offset is not None:
             payload["offset"] = self.offset
@@ -363,7 +375,12 @@ class Bot:
             if not isinstance(update, dict) or not isinstance(update.get("update_id"), int):
                 continue
             self.offset = max(self.offset or 0, update["update_id"] + 1)
-            self.handle(update)
+            try:
+                self.handle(update)
+            # Last resort, on purpose: one bad update must not stop the bot (a crash loop after
+            # each restart otherwise); the type name only, `str(error)` may hold anything.
+            except Exception as error:  # noqa: BLE001
+                log.error("handling an update failed: %s", type(error).__name__)
 
     def step(self) -> None:
         """`poll()`, with errors logged and waited out; exits 1 on 401 (token revoked)."""
