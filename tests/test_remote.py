@@ -167,6 +167,77 @@ def test_load_token_accepts_32_characters(monkeypatch):
     assert remote.load_token() == "y" * 32
 
 
+# An env_file line `CALORIES_MCP_TOKEN=<token> ` or a pasted newline: the value is padded, but
+# h11 strips header-value whitespace, so the padded token could never be presented.
+PADDED_TOKENS = [f"{TOKEN} ", f" {TOKEN}", f"\n{TOKEN}\n", f"\t {TOKEN} \r\n"]
+
+
+@pytest.mark.parametrize("value", PADDED_TOKENS, ids=["trailing", "leading", "newlines", "mixed"])
+def test_load_token_strips_whitespace_at_both_ends(monkeypatch, value):
+    monkeypatch.setenv(remote.TOKEN_ENV, value)
+
+    assert remote.load_token() == TOKEN
+
+
+def test_a_padded_token_still_lets_the_stripped_token_through(monkeypatch):
+    monkeypatch.setenv(remote.TOKEN_ENV, f" {TOKEN} \n")
+
+    with TestClient(remote.build_app(remote.load_token())) as test_client:
+        response = post_mcp(test_client, INITIALIZE, bearer(TOKEN))
+
+    assert response.status_code == 200
+
+
+def test_the_length_check_applies_to_the_stripped_token(monkeypatch):
+    monkeypatch.setenv(remote.TOKEN_ENV, "   " + "x" * 31 + "   ")
+
+    with pytest.raises(remote.ConfigError, match=remote.TOKEN_ENV):
+        remote.load_token()
+
+
+# Each is at least 32 characters, so only the character check can refuse it. None of them can
+# be sent in an Authorization header as is: every request would get 401 with no reason given.
+UNUSABLE_TOKENS = [
+    "a" * 20 + "“" + "b" * 20,  # A smart quote.
+    "a" * 20 + "токен" + "b" * 20,  # Cyrillic.
+    "a" * 20 + " " + "b" * 20,  # Inner space.
+    "a" * 20 + "\t" + "b" * 20,  # Inner tab.
+    "a" * 20 + "\x7f" + "b" * 20,  # DEL: ASCII, not printable.
+]
+UNUSABLE_IDS = ["smart-quote", "cyrillic", "inner-space", "inner-tab", "del"]
+
+
+@pytest.mark.parametrize("value", UNUSABLE_TOKENS, ids=UNUSABLE_IDS)
+def test_load_token_refuses_a_token_that_is_not_printable_ascii(monkeypatch, value):
+    monkeypatch.setenv(remote.TOKEN_ENV, value)
+
+    with pytest.raises(remote.ConfigError) as error_info:
+        remote.load_token()
+
+    message = str(error_info.value)
+    assert remote.TOKEN_ENV in message
+    assert "printable ASCII" in message
+    assert "calories-mcp-token" in message
+    assert value not in message
+    assert "a" * 20 not in message and "b" * 20 not in message
+
+
+@pytest.mark.parametrize("value", UNUSABLE_TOKENS, ids=UNUSABLE_IDS)
+def test_startup_refuses_a_token_that_is_not_printable_ascii(monkeypatch, capsys, value):
+    monkeypatch.setenv(remote.TOKEN_ENV, value)
+    monkeypatch.setattr(remote, "_serve", lambda *args: pytest.fail("must not serve"))
+
+    with pytest.raises(SystemExit) as exit_info:
+        remote.run()
+
+    assert exit_info.value.code == 2
+    captured = capsys.readouterr()
+    assert remote.TOKEN_ENV in captured.err
+    assert value not in captured.err
+    assert "a" * 20 not in captured.err
+    assert captured.out == ""
+
+
 @pytest.mark.parametrize(
     ("env", "expected"),
     [

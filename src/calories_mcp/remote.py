@@ -54,12 +54,24 @@ class ConfigError(Exception):
 
 
 def load_token() -> str:
-    """CALORIES_MCP_TOKEN, at least MIN_TOKEN_LENGTH characters; ConfigError otherwise."""
-    token = os.environ.get(TOKEN_ENV, "")
+    """CALORIES_MCP_TOKEN without whitespace at either end; ConfigError unless it then has at
+    least MIN_TOKEN_LENGTH characters, all printable ASCII but space ('!'..'~').
+
+    Stripped like USDA_FDC_API_KEY (D11): a trailing space in an env_file must not turn into a
+    token no client can send, since h11 strips header-value whitespace. Anything else outside
+    '!'..'~' (a smart quote, Cyrillic, an inner space) can't be presented as `Bearer <token>`
+    either, so startup is refused instead of every request getting a 401 with no reason given.
+    Neither message contains the value."""
+    token = os.environ.get(TOKEN_ENV, "").strip()
     if len(token) < MIN_TOKEN_LENGTH:
         raise ConfigError(
             f"{TOKEN_ENV} is not set or too short: it needs at least {MIN_TOKEN_LENGTH} "
             "characters. Generate one with `uv run calories-mcp-token` and set it in the environment."
+        )
+    if not all("!" <= char <= "~" for char in token):
+        raise ConfigError(
+            f"{TOKEN_ENV} must be printable ASCII with no spaces (no smart quotes, no Cyrillic). "
+            "Generate one with `uv run calories-mcp-token` and set it in the environment."
         )
     return token
 
