@@ -1,5 +1,6 @@
 """The MCP tool functions: thin wrappers that parse arguments and call `library` /
-`recipes` / `diary`.
+`recipes` / `diary` (and `off`, Open Food Facts, from `find_food` when the library has no
+match).
 
 Each call opens its own short-lived connection: sync tools run on worker threads, and a
 sqlite3 connection must not be shared between threads. The schema is migrated once, when the
@@ -13,7 +14,7 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from calories_mcp import db, diary, library, recipes
+from calories_mcp import db, diary, library, off, recipes
 from calories_mcp.dates import parse_date
 from calories_mcp.diary import LogItem
 from calories_mcp.library import (
@@ -50,6 +51,9 @@ CookedWeight = Annotated[
     float | None,
     Field(**COOKED_WEIGHT_G.field_kwargs(), description="Weight of the whole cooked dish in grams"),
 ]
+# One short line each: the full rule is in find_food's description (server.TOOLS).
+OFF_FOUND = "off_results: Open Food Facts candidates, NOT saved; see find_food's description."
+OFF_NOT_FOUND = "Not in the library or Open Food Facts: ask the owner for the label values."
 DateArg = Annotated[
     str | None, Field(description='YYYY-MM-DD, "today" or "yesterday" (Kyiv); default today')
 ]
@@ -138,7 +142,12 @@ def find_food(
     barcode: str | None = None,
 ) -> dict[str, Any]:
     with _connection() as conn:
-        return {"foods": library.find_food(conn, query=query, barcode=barcode)}
+        foods = library.find_food(conn, query=query, barcode=barcode)
+    if foods:
+        return {"foods": foods}
+    # Library first (D2): Open Food Facts only when nothing is saved.
+    found = off.CLIENT.find(query, barcode)
+    return {"foods": [], "off_results": found, "note": OFF_FOUND if found else OFF_NOT_FOUND}
 
 
 def save_recipe(

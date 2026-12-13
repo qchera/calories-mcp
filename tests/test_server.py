@@ -10,6 +10,7 @@ import json
 from contextlib import closing
 
 import pytest
+from helpers import call, result_text
 from mcp import Client
 from mcp.server import MCPServer
 from mcp.types import CallToolResult
@@ -20,18 +21,6 @@ from calories_mcp.errors import CaloriesError
 
 def list_tools(mcp: MCPServer):
     return asyncio.run(mcp.list_tools())
-
-
-def call(mcp: MCPServer, name: str, arguments: dict) -> CallToolResult:
-    async def run() -> CallToolResult:
-        async with Client(mcp) as client:
-            return await client.call_tool(name, arguments)
-
-    return asyncio.run(run())
-
-
-def result_text(result: CallToolResult) -> str:
-    return " ".join(block.text for block in result.content)
 
 
 def echo(text: str) -> str:
@@ -66,7 +55,7 @@ def test_server_name():
 
 
 TOOL_ANNOTATIONS = {
-    "find_food": server.READ_ONLY,
+    "find_food": server.READ_ONLY_OPEN_WORLD,
     "save_food": server.WRITES_LOCAL_DB,
     "update_food": server.EDITS_LOCAL_DB,
     "find_recipe": server.READ_ONLY,
