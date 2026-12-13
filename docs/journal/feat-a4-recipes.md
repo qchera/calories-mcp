@@ -1,6 +1,6 @@
 # Журнал задачі A4 — рецепти
 
-- PR: TBD
+- PR: #4
 - Гілка: `feat/a4-recipes`
 
 ## Очікуваний результат
@@ -37,3 +37,5 @@
 
 | # | Раунд | Зауваження | Тест | Статус |
 | --- | --- | --- | --- | --- |
+| 1 | `/code-review high` | Порції на виході округлювались до 0,1: ¼ порції показувалась як 0,2 (`round(0.25, 1) == 0.2`), 0,75 — як 0,8, рецепт на 2,25 порції — як 2,2. Тепер порції рецептів і записів — до 0,01, грами й нутрієнти — до 0,1; `DESIGN.md` оновлено | `tests/test_recipes.py::test_quarter_portions_are_shown_to_two_decimals` (0,25 / 0,75 / 1,25: `log`, `get_day`, `edit_entry`), `test_recipe_portions_are_shown_to_two_decimals` (2,25: `save_recipe`, `find_recipe`); до виправлення: `assert 0.2 == 0.25`, `0.8 == 0.75`, `1.2 == 1.25`, `2.2 == 2.25` | виправлено, `6a55dcd` (+ docstring `a6e5922`) |
+| 2 | `/code-review high` | `Field(gt=0)` пропускає inf, а lax-режим перетворює рядок `"Infinity"` на inf: `save_recipe(portions=inf)` давав 0 ккал на порцію; `log` / `edit_entry` з inf записували kcal = inf (проходить `CHECK kcal >= 0`), підсумки `get_day` ставали `Infinity` (не валідний JSON). Тепер `allow_inf_nan=False` на всіх float-аргументах інструментів (`save_food` / `update_food` КБЖВ і `serving_g`, `save_recipe` / `update_recipe` `portions` / `cooked_weight_g`, `edit_entry` `grams` / `portions`) і в `LogItem` / `RecipeItem`; логіка (`_check_values`, `_check_amounts`, `_check_items`, `log`, `edit_entry`) кидає `CaloriesError` «… must be a finite number» для прямих викликів. Побічно знайдено: NaN у SQLite зберігався як NULL і падав сирим `IntegrityError` | `tests/test_server.py::test_infinite_or_nan_amounts_are_a_tool_error_and_write_nothing` (16 випадків через `mcp.Client`, 13 з inf падали до виправлення: `is_error=False`, `"kcal": Infinity`; 3 з NaN уже відхилялись `gt=0` — лишились як захист); логіка: `test_library.py::test_non_finite_values_are_rejected_and_write_nothing`, `test_recipes.py::test_save_and_update_recipe_reject_non_finite_amounts`, `test_recipe_rejects_non_finite_ingredient_grams`, `test_log_rejects_non_finite_recipe_amounts`, `test_edit_entry_rejects_non_finite_portions`, `test_diary.py::test_log_rejects_non_finite_food_amounts`, `test_edit_entry_rejects_non_finite_grams` (17 випадків, усі падали до виправлення: `DID NOT RAISE` або `IntegrityError`) | виправлено, `a4ea881` |
