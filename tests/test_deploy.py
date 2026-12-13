@@ -20,6 +20,7 @@ COMPOSE_TEXT = COMPOSE.read_text()
 SERVE = json.loads((ROOT / "deploy" / "docker" / "serve.json").read_text())
 DOCKERFILE = (ROOT / "Dockerfile").read_text()
 DOCKERIGNORE = (ROOT / ".dockerignore").read_text()
+RUNBOOK = ROOT / "docs" / "deploy" / "hetzner.md"
 SERVER, SIDECAR = "calories-mcp", "tailscale"
 SERVICES = [SIDECAR, SERVER]
 
@@ -243,3 +244,15 @@ def test_the_build_context_is_an_allowlist_of_what_the_image_needs():
         "src/.env",
     ):
         assert not in_build_context(path), path
+
+
+def test_the_runbook_never_puts_the_token_in_command_arguments():
+    """Rule 4 of the runbook: a header in curl's argv is visible in `ps` while curl runs, so the
+    bearer token goes to curl on stdin (`-H @-`), never as `-H "Authorization: Bearer $T"`."""
+    in_argv = re.compile(r"""(?:-H|--header)\s+["']?Authorization:\s*Bearer\s+\$""", re.IGNORECASE)
+    offending = [
+        f"{number}: {line.strip()}"
+        for number, line in enumerate(RUNBOOK.read_text().splitlines(), 1)
+        if in_argv.search(line)
+    ]
+    assert not offending, f"{RUNBOOK} passes the token in argv:\n" + "\n".join(offending)

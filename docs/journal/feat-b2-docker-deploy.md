@@ -70,6 +70,12 @@
 
 Не перевірялося локально: вхід вузла в tailnet і сам Funnel (немає ключа Tailscale), запити до Open Food Facts і USDA з IP Hetzner, доступ хоста до IP контейнера (Docker Desktop тримає bridge у віртуальній машині), збирання під x86.
 
+## Рев'ю
+
+| # | Раунд | Зауваження | Тест | Статус |
+| --- | --- | --- | --- | --- |
+| 1 | 1, `high` | Перевірка кроку 8 runbook передавала токен аргументом curl (`-H "Authorization: Bearer $T"`): поки curl працює, його видно в `ps` — це порушує правило 4 самого runbook (секрети не в аргументах команд). Тепер заголовок іде через stdin: `printf 'Authorization: Bearer %s\n' "$T" \| curl … -H @-` (printf — вбудована команда zsh, тож токена немає в аргументах жодного процесу); `read -s T` і `unset T` лишились. `-H @file` / `@-` є в curl з 7.55.0, на Mac — curl 8.7.1; локальна перевірка з фіктивним значенням проти слухача на 127.0.0.1: сервер отримав саме `Authorization: Bearer <значення>`, `Content-Type` і тіло | `test_the_runbook_never_puts_the_token_in_command_arguments` (шукає `-H` / `--header` з `Authorization: Bearer $`); на старому runbook упав на рядку 202 | виправлено |
+
 ## Що лишається власнику
 
 1. Кроки 0–6 runbook [`docs/deploy/hetzner.md`](../deploy/hetzner.md): перевірки місця й пам'яті, політика й ключ Tailscale, клон, `/etc/calories-mcp/{env,tailscale.env}`, `/var/lib/calories-mcp`, `up -d --build`.

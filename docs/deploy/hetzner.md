@@ -198,8 +198,9 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST "$URL/mcp" $R     # 401
 
 read -s T            # окремою командою: вставте токен, Enter; на екрані нічого не з'явиться
 echo ${#T}           # 43
-curl -s -X POST "$URL/mcp" $R \
-  -H "Authorization: Bearer $T" \
+# Заголовок з токеном іде в curl через stdin (`-H @-`), а не аргументом: аргументи curl видно в `ps`, поки він працює (правило 4); printf — вбудована команда zsh, тож токена немає в аргументах жодного процесу.
+printf 'Authorization: Bearer %s\n' "$T" | curl -s -X POST "$URL/mcp" $R \
+  -H @- \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -H 'MCP-Protocol-Version: 2025-06-18' \
