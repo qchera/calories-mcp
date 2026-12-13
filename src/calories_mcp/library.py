@@ -11,6 +11,7 @@ alias: a renamed food would keep its old name as a stale alias.
 
 import sqlite3
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
 from calories_mcp.errors import CaloriesError
@@ -23,10 +24,84 @@ SOURCES: tuple[str, ...] = get_args(Source)
 EDITABLE = ("name", "brand", "barcode", *MACROS, "serving_g", "source", "source_ref", "verified")
 FIND_LIMIT = 10
 
+Nutrients = dict[str, float | None]
+
 
 def round1(value: float | None) -> float | None:
     """A number for output: one decimal; the database keeps full precision."""
     return None if value is None else round(value, 1)
+
+
+def round_portions(value: float | None) -> float | None:
+    """Portions for output: two decimals, so a quarter portion shows as 0.25, not 0.2."""
+    return None if value is None else round(value, 2)
+
+
+@dataclass(frozen=True)
+class Range:
+    """Realistic domain bounds of one input: `low < value <= high` when `low_open`, else
+    `low <= value <= high`.
+
+    Inputs only (stored rows are not re-checked): a finite but huge amount (1e308 g) or a
+    tiny divisor (portions 1e-308) overflowed computed values to inf, which is not valid
+    JSON. inf and NaN are out of every range. `field_kwargs` puts the same bounds into a
+    pydantic `Field`, so the tool's input schema shows them to the model.
+    """
+
+    low: float
+    high: float
+    low_open: bool = False
+
+    def check(self, field: str, value: float | None) -> None:
+        """A CaloriesError when `value` (None = not given) is outside the range."""
+        if value is None:
+            return
+        inside = self.low < value if self.low_open else self.low <= value
+        if not (inside and value <= self.high):
+            raise CaloriesError(f"{field} must be {self}")
+
+    def __str__(self) -> str:
+        if self.low_open:
+            return f"greater than {self.low:g} and at most {self.high:g}"
+        return f"between {self.low:g} and {self.high:g}"
+
+    def field_kwargs(self) -> dict[str, Any]:
+        low = {"gt": self.low} if self.low_open else {"ge": self.low}
+        return {**low, "le": self.high, "allow_inf_nan": False}
+
+
+# Per 100 g: pure fats are the most energy-dense foods, ~902 kcal (USDA: lard, beef tallow,
+# cod liver oil), so 1000 kcal leaves headroom; a macro can't exceed 100 g.
+KCAL = Range(0, 1000)
+MACRO_G = Range(0, 100)
+NUTRIENT_RANGES = {"kcal": KCAL, "protein": MACRO_G, "fat": MACRO_G, "carbs": MACRO_G}
+SERVING_G = Range(0, 5000, low_open=True)
+# Eaten grams (of a food or a cooked dish) and an ingredient's grams in the pot: up to 10 kg,
+# so an entry is at most 10000 g × 1000 kcal / 100 g = 100000 kcal.
+GRAMS = Range(0, 10000, low_open=True)
+SERVINGS = Range(0, 100, low_open=True)
+PORTIONS = Range(0, 100, low_open=True)  # Eaten portions.
+# How many portions a pot makes: a lower bound, so per_portion (totals / portions) can't explode.
+RECIPE_PORTIONS = Range(0.1, 100)
+COOKED_WEIGHT_G = Range(1, 100000)
+
+
+def macros(row: sqlite3.Row) -> Nutrients:
+    """The `MACROS` columns of a food, ingredient or entry row."""
+    return {field: row[field] for field in MACROS}
+
+
+def scaled(nutrients: Nutrients, factor: float) -> Nutrients:
+    """`nutrients` × `factor` (`grams / 100` for a per-100 g food); unknown stays unknown."""
+    return {field: None if value is None else value * factor for field, value in nutrients.items()}
+
+
+def words_condition(column: str, key: str) -> tuple[str, dict[str, str]]:
+    """SQL true when every word of `key` (a `normalize_key()` key) is a substring of the
+    SQL expression `column`, and its named parameters (`:w0`, `:w1`, ...)."""
+    words = key.split(" ")
+    sql = " AND ".join(f"instr({column}, :w{i}) > 0" for i in range(len(words)))
+    return sql, {f"w{i}": word for i, word in enumerate(words)}
 
 
 def _food_key(text: str | None) -> str | None:
@@ -51,11 +126,8 @@ def _clean(text: str | None) -> str | None:
 def _check_values(values: dict[str, Any]) -> None:
     if "name" in values and values["name"] is None:
         raise CaloriesError("A name can't be empty")
-    for field in MACROS:
-        if values.get(field) is not None and values[field] < 0:
-            raise CaloriesError(f"{field} can't be negative")
-    if values.get("serving_g") is not None and values["serving_g"] <= 0:
-        raise CaloriesError("serving_g must be greater than 0")
+    for field, bounds in (*NUTRIENT_RANGES.items(), ("serving_g", SERVING_G)):
+        bounds.check(field, values.get(field))
     if "source" in values and values["source"] not in SOURCES:
         raise CaloriesError(f"source must be one of {', '.join(SOURCES)}")
 
@@ -214,7 +286,7 @@ def find_food(
         raise CaloriesError("Give a query (food name) or a barcode")
     key = normalize_key(query)
     _register_food_key(conn)
-    words = key.split(" ")
+    condition, params = words_condition("h.text", key)
     rows = conn.execute(
         f"""
         WITH haystack AS (
@@ -228,10 +300,10 @@ def find_food(
             FROM foods f
         )
         SELECT f.* FROM foods f JOIN haystack h ON h.id = f.id
-        WHERE {" AND ".join(f"instr(h.text, :w{i}) > 0" for i in range(len(words)))}
+        WHERE {condition}
         ORDER BY h.exact DESC, f.verified DESC, f.name, f.id
         LIMIT {FIND_LIMIT}
         """,
-        {"key": key, **{f"w{i}": word for i, word in enumerate(words)}},
+        {"key": key, **params},
     ).fetchall()
     return [_food_out(conn, row) for row in rows]

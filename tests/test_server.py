@@ -69,6 +69,9 @@ TOOL_ANNOTATIONS = {
     "find_food": server.READ_ONLY,
     "save_food": server.WRITES_LOCAL_DB,
     "update_food": server.EDITS_LOCAL_DB,
+    "find_recipe": server.READ_ONLY,
+    "save_recipe": server.WRITES_LOCAL_DB,
+    "update_recipe": server.EDITS_LOCAL_DB,
     "log": server.WRITES_LOCAL_DB,
     "edit_entry": server.EDITS_LOCAL_DB,
     "delete_entry": server.DELETES_LOCAL_DB,
@@ -88,15 +91,16 @@ def test_read_tools_are_read_only_and_only_delete_is_destructive():
     """Edits are not destructive (owner decision D9): no confirmation prompt per correction."""
     by_name = {tool.name: tool.annotations for tool in list_tools(server.build_server())}
 
-    for name in ("find_food", "get_day", "get_week"):
+    read_only = {"find_food", "find_recipe", "get_day", "get_week"}
+    for name in read_only:
         assert by_name[name].read_only_hint is True
-    for name in set(by_name) - {"find_food", "get_day", "get_week"}:
+    for name in set(by_name) - read_only:
         assert by_name[name].read_only_hint is False
     assert by_name["delete_entry"].destructive_hint is True
     assert by_name["delete_entry"].idempotent_hint is True
     for name in set(by_name) - {"delete_entry"}:
         assert by_name[name].destructive_hint is False
-    for name in ("update_food", "edit_entry"):
+    for name in ("update_food", "update_recipe", "edit_entry"):
         assert by_name[name].idempotent_hint is True
 
 
@@ -165,22 +169,25 @@ def payload(result: CallToolResult) -> dict:
     return result.structured_content
 
 
+def save_food_args(
+    name: str, kcal: float, protein: float | None, fat: float, carbs: float, **extra
+) -> dict:
+    """`save_food` arguments for a label food; `extra` adds optional ones (aliases, ...)."""
+    return {
+        "name": name,
+        "kcal": kcal,
+        "protein": protein,
+        "fat": fat,
+        "carbs": carbs,
+        "source": "label",
+        **extra,
+    }
+
+
 def test_save_find_log_and_get_day_end_to_end():
     mcp = server.build_server()
     saved = payload(
-        call(
-            mcp,
-            "save_food",
-            {
-                "name": "гранола axa",
-                "kcal": 437,
-                "protein": 9.5,
-                "fat": 18,
-                "carbs": 58,
-                "source": "label",
-                "aliases": ["Гранола"],
-            },
-        )
+        call(mcp, "save_food", save_food_args("гранола axa", 437, 9.5, 18, 58, aliases=["Гранола"]))
     )
 
     found, logged, day = call_many(
@@ -202,20 +209,7 @@ def test_save_find_log_and_get_day_end_to_end():
 
 def test_edit_delete_and_week_end_to_end():
     mcp = server.build_server()
-    food = payload(
-        call(
-            mcp,
-            "save_food",
-            {
-                "name": "йогурт",
-                "kcal": 60,
-                "protein": None,
-                "fat": 2,
-                "carbs": 6,
-                "source": "label",
-            },
-        )
-    )
+    food = payload(call(mcp, "save_food", save_food_args("йогурт", 60, None, 2, 6)))
     entry = payload(call(mcp, "log", {"items": [{"food_id": food["id"], "grams": 100}]}))["logged"][
         0
     ]
@@ -251,10 +245,24 @@ def test_edit_delete_and_week_end_to_end():
         ("get_day", {"date": "2026-02-30"}, "Invalid date"),
         ("delete_entry", {"entry_id": 5}, "No diary entry with id 5"),
         ("find_food", {}, "Give a query"),
+        (
+            "save_recipe",
+            {"name": "Борщ", "items": [{"food_id": 99, "grams": 1}], "portions": 1},
+            "No food with id 99",
+        ),
+        ("save_recipe", {"name": "Борщ", "items": [{"food_id": 1, "grams": 1}]}, "Give portions"),
+        ("update_recipe", {"recipe_id": 5, "portions": 2}, "No recipe with id 5"),
+        ("log", {"items": [{"recipe_id": 5, "portions": 1}]}, "No recipe with id 5"),
+        ("log", {"items": [{"recipe_id": 5, "servings": 1}]}, "servings are for a food"),
+        ("log", {"items": [{"food_id": 1, "recipe_id": 5, "grams": 1}]}, "exactly one of food_id"),
     ],
 )
 def test_domain_errors_reach_the_model(name, arguments, message):
-    result = call(server.build_server(), name, arguments)
+    """Food 1 exists, so a recipe error is about the recipe, not a missing ingredient."""
+    mcp = server.build_server()
+    payload(call(mcp, "save_food", save_food_args("Капеліні", 359, 12.5, 2, 71)))
+
+    result = call(mcp, name, arguments)
 
     assert result.is_error
     assert message in result_text(result)
@@ -265,3 +273,218 @@ def test_invalid_arguments_are_a_tool_error():
 
     assert result.is_error
     assert "exactly one of grams or servings" in result_text(result)
+
+
+def test_recipe_save_find_log_update_end_to_end():
+    mcp = server.build_server()
+    capellini, mince = (
+        payload(call(mcp, "save_food", save_food_args(*food)))["id"]
+        for food in (("Капеліні Barilla", 359, 12.5, 2, 71), ("Курячий фарш", 143, 17.4, 8.1, 0))
+    )
+    recipe = payload(
+        call(
+            mcp,
+            "save_recipe",
+            {
+                "name": "Капеліні з фаршем",
+                "items": [{"food_id": capellini, "grams": 500}, {"food_id": mince, "grams": 400}],
+                "portions": 2,
+            },
+        )
+    )
+
+    found, logged, updated, by_grams, edited = call_many(
+        mcp,
+        [
+            ("find_recipe", {"query": "капеліні"}),
+            ("log", {"items": [{"recipe_id": recipe["id"], "portions": 0.5}]}),
+            ("update_recipe", {"recipe_id": recipe["id"], "cooked_weight_g": 1350}),
+            ("log", {"items": [{"recipe_id": recipe["id"], "grams": 300}]}),
+            ("edit_entry", {"entry_id": 1, "portions": 1}),
+        ],
+    )
+
+    assert recipe["totals"]["kcal"] == 2367
+    assert [r["id"] for r in payload(found)["recipes"]] == [recipe["id"]]
+    entry = payload(logged)["logged"][0]
+    assert (entry["name"], entry["portions"], entry["kcal"]) == ("Капеліні з фаршем", 0.5, 591.8)
+    assert payload(updated)["cooked_weight_g"] == 1350
+    assert payload(by_grams)["logged"][0]["kcal"] == 526
+    assert payload(edited)["entry"]["kcal"] == 1183.5
+    assert payload(edited)["day"]["totals"]["kcal"] == 1183.5 + 526
+
+
+def test_duplicate_recipe_name_reaches_the_model():
+    mcp = server.build_server()
+    food = payload(call(mcp, "save_food", save_food_args("Буряк", 43, 1.6, 0.2, 9.6)))["id"]
+    arguments = {"items": [{"food_id": food, "grams": 300}], "portions": 4}
+    first = payload(call(mcp, "save_recipe", {"name": "Борщ", **arguments}))
+
+    result = call(mcp, "save_recipe", {"name": "борщ", **arguments})
+
+    assert result.is_error
+    assert f'Recipe {first["id"]} "Борщ" already has this name' in result_text(result)
+
+
+def db_state(tmp_db) -> dict:
+    """Everything a rejected call could have written: row counts and the amounts of row 1."""
+    with closing(db.connect(tmp_db)) as conn:
+        return {
+            table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table}")]
+            for table in ("foods", "recipes", "recipe_items", "entries")
+        }
+
+
+def seeded_server() -> MCPServer:
+    """A server over the temporary database with food 1 (serving 40 g), recipe 1
+    (2 portions, 1000 g cooked), entries 1 (grams) and 2 (portions)."""
+    mcp = server.build_server()
+    food_args = save_food_args("Капеліні", 359, 12.5, 2, 71, serving_g=40)
+    food = payload(call(mcp, "save_food", food_args))["id"]
+    recipe = {
+        "name": "Капеліні",
+        "items": [{"food_id": food, "grams": 500}],
+        "portions": 2,
+        "cooked_weight_g": 1000,
+    }
+    recipe_id = payload(call(mcp, "save_recipe", recipe))["id"]
+    for item in ({"food_id": food, "grams": 100}, {"recipe_id": recipe_id, "portions": 1}):
+        payload(call(mcp, "log", {"items": [item]}))
+    return mcp
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("log", {"items": [{"recipe_id": 1, "portions": "Infinity"}]}),
+        ("log", {"items": [{"recipe_id": 1, "grams": "Infinity"}]}),
+        ("log", {"items": [{"food_id": 1, "grams": "Infinity"}]}),
+        ("log", {"items": [{"food_id": 1, "servings": "Infinity"}]}),
+        ("log", {"items": [{"food_id": 1, "grams": "NaN"}]}),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1}], "portions": "Infinity"},
+        ),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": "Infinity"}], "portions": 1},
+        ),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1}], "cooked_weight_g": "Infinity"},
+        ),
+        ("update_recipe", {"recipe_id": 1, "portions": "Infinity"}),
+        ("update_recipe", {"recipe_id": 1, "cooked_weight_g": "NaN"}),
+        ("save_food", save_food_args("Сіль", "Infinity", 0, 0, 0)),
+        ("save_food", save_food_args("Сіль", 0, 0, 0, 0, serving_g="Infinity")),
+        ("update_food", {"food_id": 1, "protein": "Infinity"}),
+        ("update_food", {"food_id": 1, "serving_g": "NaN"}),
+        ("edit_entry", {"entry_id": 1, "grams": "Infinity"}),
+        ("edit_entry", {"entry_id": 2, "portions": "Infinity"}),
+    ],
+)
+def test_infinite_or_nan_amounts_are_a_tool_error_and_write_nothing(tmp_db, name, arguments):
+    """Lax mode turns "Infinity" into inf, which passes gt=0 and the database CHECKs and
+    makes totals inf (not valid JSON); NaN already fails gt=0 and is a regression guard.
+    Food 1 (serving 40 g), recipe 1 (2 portions, 1000 g cooked), entries 1 (grams) and
+    2 (portions) exist, so every call would succeed with a finite amount."""
+    mcp = seeded_server()
+    before = db_state(tmp_db)
+
+    result = call(mcp, name, arguments)
+
+    assert result.is_error, result_text(result)
+    assert db_state(tmp_db) == before
+    assert payload(call(mcp, "get_day", {}))["totals"]["kcal"] == 359 + 897.5
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("log", {"items": [{"food_id": 1, "grams": 1e308}]}),
+        ("log", {"items": [{"food_id": 1, "grams": 10000.1}]}),
+        ("log", {"items": [{"food_id": 1, "servings": 101}]}),
+        ("log", {"items": [{"recipe_id": 1, "grams": 1e308}]}),
+        ("log", {"items": [{"recipe_id": 1, "portions": 1e308}]}),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1}], "portions": 1e-308},
+        ),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1}], "portions": 0.09},
+        ),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1e308}], "portions": 1},
+        ),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1}], "cooked_weight_g": 0.5},
+        ),
+        ("update_recipe", {"recipe_id": 1, "portions": 101}),
+        ("update_recipe", {"recipe_id": 1, "cooked_weight_g": 100001}),
+        ("save_food", save_food_args("Сіль", 1e308, 0, 0, 0)),
+        ("save_food", save_food_args("Сіль", 1000.1, 0, 0, 0)),
+        ("save_food", save_food_args("Сіль", 0, 100.1, 0, 0)),
+        ("save_food", save_food_args("Сіль", 0, 0, 0, 0, serving_g=5001)),
+        ("update_food", {"food_id": 1, "carbs": 101}),
+        ("edit_entry", {"entry_id": 1, "grams": 1e308}),
+        ("edit_entry", {"entry_id": 2, "portions": 1e308}),
+    ],
+)
+def test_out_of_range_amounts_are_a_tool_error_and_write_nothing(tmp_db, name, arguments):
+    """Code review (medium): finite but huge inputs overflowed to inf in computed values
+    (1e308 g of pasta twice -> day total Infinity, invalid JSON; portions=1e-308 -> inf
+    per_portion). Inputs now have domain bounds, see `library` ranges."""
+    mcp = seeded_server()
+    before = db_state(tmp_db)
+
+    result = call(mcp, name, arguments)
+
+    assert result.is_error, result_text(result)
+    assert db_state(tmp_db) == before
+
+
+def test_range_bounds_show_in_the_tool_schemas():
+    """The model sees the limits in the input schema, not only in an error after the call."""
+    tools = {tool.name: tool.input_schema for tool in list_tools(server.build_server())}
+    save_food = tools["save_food"]["properties"]
+    kcal = next(t for t in save_food["kcal"]["anyOf"] if t.get("type") == "number")
+
+    assert (kcal["minimum"], kcal["maximum"]) == (0, 1000)
+    assert json.dumps(tools["log"]).count('"maximum": 10000') >= 1
+    portions = tools["save_recipe"]["properties"]["portions"]["anyOf"][0]
+    assert (portions["minimum"], portions["maximum"]) == (0.1, 100)
+
+
+def test_pure_fat_at_902_kcal_is_saved_through_the_tool(tmp_db):
+    """Code review (medium, round 3): lard / tallow / cod liver oil are 902 kcal per 100 g."""
+    mcp = seeded_server()
+
+    result = call(mcp, "save_food", save_food_args("Смалець", 902, 0, 100, 0))
+
+    assert not result.is_error, result_text(result)
+    assert payload(result)["per_100g"]["kcal"] == 902
+
+
+def test_boundary_amounts_are_accepted(tmp_db):
+    mcp = seeded_server()
+    food = payload(call(mcp, "save_food", save_food_args("Олія", 1000, 0, 100, 0, serving_g=5000)))
+    recipe = {
+        "name": "Олія на ложку",
+        "items": [{"food_id": food["id"], "grams": 10000}],
+        "portions": 0.1,
+        "cooked_weight_g": 100000,
+    }
+    recipe_id = payload(call(mcp, "save_recipe", recipe))["id"]
+    items = [
+        {"food_id": food["id"], "grams": 10000},
+        {"food_id": food["id"], "servings": 100},
+        {"recipe_id": recipe_id, "portions": 100},
+    ]
+
+    logged = payload(call(mcp, "log", {"items": items}))["logged"]
+
+    assert [entry["kcal"] for entry in logged[:1]] == [100000]
+    assert all(entry["kcal"] > 0 for entry in logged)

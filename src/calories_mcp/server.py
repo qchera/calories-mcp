@@ -27,7 +27,10 @@ INSTRUCTIONS = (
     "Personal calorie tracker: the owner's food library and diary with kcal, protein, fat and "
     "carbs per item and per day. To log a meal: find_food for each item; if a food is missing, "
     "save_food it after the owner confirms its per-100 g values (from the label); then log all "
-    "items in one call. Unknown nutrients are null, never 0. Dates are Kyiv dates."
+    "items in one call. For a home-cooked dish: find_recipe, then log it by portions or by "
+    "grams of the cooked dish (save_recipe it first if missing); cooked again with a different "
+    "weight or number of portions, update_recipe it. Unknown nutrients are null, never 0. "
+    "Dates are Kyiv dates."
 )
 
 # Tool annotations. Every tool passes one to `add_tool` explicitly: there is no default, so a
@@ -81,11 +84,43 @@ TOOLS = (
         ),
     ),
     (
+        tools.find_recipe,
+        READ_ONLY,
+        (
+            "Find the owner's recipes by name words (case-insensitive); no query lists all (up "
+            "to 50, by name). Each recipe has portions, cooked_weight_g, ingredients with their "
+            "kcal/protein/fat/carbs, totals for the whole pot, per_portion and per_100g of the "
+            "cooked dish. A nutrient unknown in any ingredient is null in totals/per_portion/"
+            "per_100g (unknown, never 0). An empty list means the recipe isn't saved yet."
+        ),
+    ),
+    (
+        tools.save_recipe,
+        WRITES_LOCAL_DB,
+        (
+            "Save a home-cooked dish: name, ingredients (library food_id + raw grams in the "
+            "whole pot, each food once), and portions and/or cooked_weight_g (at least one), "
+            "so it can be logged by portion or by grams of the cooked dish. Returns the recipe "
+            "with its nutrients (a nutrient unknown in any ingredient is null, never 0). A "
+            "name already used is an error naming that recipe."
+        ),
+    ),
+    (
+        tools.update_recipe,
+        EDITS_LOCAL_DB,
+        (
+            "Change a recipe: pass only the fields to change; items replaces the whole "
+            "ingredient list. Use it when the dish is cooked again with a different "
+            "cooked_weight_g or portions. Past diary entries keep their logged values."
+        ),
+    ),
+    (
         tools.log,
         WRITES_LOCAL_DB,
         (
-            "Log eaten foods at once (no draft): items of food_id with grams, or servings for a "
-            "food with serving_g. date defaults to today (Kyiv); a past date gets the current "
+            "Log eaten foods and recipes at once (no draft): items of food_id with grams, or "
+            "servings for a food with serving_g; or recipe_id with portions (recipe has "
+            "portions) or grams of the cooked dish (recipe has cooked_weight_g). date defaults to today (Kyiv); a past date gets the current "
             "time of day. Returns the entries with their kcal/protein/fat/carbs and the day's "
             "totals. Fix mistakes with edit_entry or delete_entry."
         ),
@@ -94,7 +129,9 @@ TOOLS = (
         tools.edit_entry,
         EDITS_LOCAL_DB,
         (
-            "Correct a diary entry: new grams (its nutrients scale proportionally) and/or move it "
+            "Correct a diary entry: new grams, or new portions for a recipe entry logged in "
+            "portions (its nutrients scale proportionally; grams and portions don't convert "
+            "into each other) and/or move it "
             "to another date, keeping its time of day; moved to today, a time later than now "
             "becomes now. Returns the entry and that day's totals."
         ),
@@ -108,8 +145,8 @@ TOOLS = (
         tools.get_day,
         READ_ONLY,
         (
-            "A day's diary (default today, Kyiv): entries with time, name, grams, kcal/protein/fat/"
-            "carbs, and totals. totals.incomplete counts entries with some nutrient unknown "
+            "A day's diary (default today, Kyiv): entries with time, name, grams (or portions for "
+            "a recipe logged in portions), kcal/protein/fat/carbs, and totals. totals.incomplete counts entries with some nutrient unknown "
             "(their unknown values are left out of the sums; a nutrient unknown on every entry "
             "has a null total, not 0)."
         ),

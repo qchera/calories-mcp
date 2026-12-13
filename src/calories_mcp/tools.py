@@ -1,4 +1,5 @@
-"""The MCP tool functions: thin wrappers that parse arguments and call `library` / `diary`.
+"""The MCP tool functions: thin wrappers that parse arguments and call `library` /
+`recipes` / `diary`.
 
 Each call opens its own short-lived connection: sync tools run on worker threads, and a
 sqlite3 connection must not be shared between threads. The schema is migrated once, when the
@@ -12,16 +13,43 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from calories_mcp import db, diary, library
+from calories_mcp import db, diary, library, recipes
 from calories_mcp.dates import parse_date
 from calories_mcp.diary import LogItem
-from calories_mcp.library import Source
+from calories_mcp.library import (
+    COOKED_WEIGHT_G,
+    GRAMS,
+    KCAL,
+    MACRO_G,
+    PORTIONS,
+    RECIPE_PORTIONS,
+    SERVING_G,
+    Source,
+)
+from calories_mcp.recipes import RecipeItem
 
-Per100 = Annotated[
-    float | None, Field(ge=0, description="Per 100 g; null if unknown (never guess 0)")
+Kcal = Annotated[
+    float | None,
+    Field(**KCAL.field_kwargs(), description="Per 100 g; null if unknown (never guess 0)"),
+]
+MacroG = Annotated[
+    float | None,
+    Field(**MACRO_G.field_kwargs(), description="Per 100 g; null if unknown (never guess 0)"),
 ]
 # update_food: null means "keep the current value", not "unknown".
-NewPer100 = Annotated[float | None, Field(ge=0, description="Per 100 g")]
+NewKcal = Annotated[float | None, Field(**KCAL.field_kwargs(), description="Per 100 g")]
+NewMacroG = Annotated[float | None, Field(**MACRO_G.field_kwargs(), description="Per 100 g")]
+ServingG = Annotated[
+    float | None, Field(**SERVING_G.field_kwargs(), description="One serving in grams")
+]
+Portions = Annotated[
+    float | None,
+    Field(**RECIPE_PORTIONS.field_kwargs(), description="How many portions the whole pot makes"),
+]
+CookedWeight = Annotated[
+    float | None,
+    Field(**COOKED_WEIGHT_G.field_kwargs(), description="Weight of the whole cooked dish in grams"),
+]
 DateArg = Annotated[
     str | None, Field(description='YYYY-MM-DD, "today" or "yesterday" (Kyiv); default today')
 ]
@@ -37,17 +65,17 @@ def _day(value: str | None):
 
 def save_food(
     name: str,
-    kcal: Per100,
-    protein: Per100,
-    fat: Per100,
-    carbs: Per100,
+    kcal: Kcal,
+    protein: MacroG,
+    fat: MacroG,
+    carbs: MacroG,
     source: Annotated[
         Source,
         Field(description="off = Open Food Facts, usda, label = from the label, estimate"),
     ],
     brand: str | None = None,
     barcode: str | None = None,
-    serving_g: Annotated[float | None, Field(gt=0, description="One serving in grams")] = None,
+    serving_g: ServingG = None,
     source_ref: Annotated[str | None, Field(description="OFF code or USDA FDC id")] = None,
     verified: Annotated[bool, Field(description="The owner checked it against the label")] = False,
     aliases: Annotated[
@@ -77,11 +105,11 @@ def update_food(
     name: str | None = None,
     brand: str | None = None,
     barcode: str | None = None,
-    kcal: NewPer100 = None,
-    protein: NewPer100 = None,
-    fat: NewPer100 = None,
-    carbs: NewPer100 = None,
-    serving_g: Annotated[float | None, Field(gt=0)] = None,
+    kcal: NewKcal = None,
+    protein: NewMacroG = None,
+    fat: NewMacroG = None,
+    carbs: NewMacroG = None,
+    serving_g: ServingG = None,
     source: Source | None = None,
     source_ref: str | None = None,
     verified: bool | None = None,
@@ -113,6 +141,46 @@ def find_food(
         return {"foods": library.find_food(conn, query=query, barcode=barcode)}
 
 
+def save_recipe(
+    name: str,
+    items: Annotated[list[RecipeItem], Field(min_length=1)],
+    portions: Portions = None,
+    cooked_weight_g: CookedWeight = None,
+) -> dict[str, Any]:
+    with _connection() as conn:
+        return recipes.save_recipe(
+            conn, name=name, items=items, portions=portions, cooked_weight_g=cooked_weight_g
+        )
+
+
+def update_recipe(
+    recipe_id: int,
+    name: str | None = None,
+    items: Annotated[
+        list[RecipeItem] | None,
+        Field(min_length=1, description="Replaces the whole ingredient list"),
+    ] = None,
+    portions: Portions = None,
+    cooked_weight_g: CookedWeight = None,
+) -> dict[str, Any]:
+    with _connection() as conn:
+        return recipes.update_recipe(
+            conn,
+            recipe_id,
+            name=name,
+            items=items,
+            portions=portions,
+            cooked_weight_g=cooked_weight_g,
+        )
+
+
+def find_recipe(
+    query: Annotated[str | None, Field(description="Recipe name words; omit to list all")] = None,
+) -> dict[str, Any]:
+    with _connection() as conn:
+        return {"recipes": recipes.find_recipe(conn, query)}
+
+
 def log(
     items: Annotated[list[LogItem], Field(min_length=1)],
     date: DateArg = None,
@@ -124,14 +192,23 @@ def log(
 
 def edit_entry(
     entry_id: int,
-    grams: Annotated[float | None, Field(gt=0, description="New eaten amount")] = None,
+    grams: Annotated[
+        float | None, Field(**GRAMS.field_kwargs(), description="New eaten grams")
+    ] = None,
+    portions: Annotated[
+        float | None,
+        Field(
+            **PORTIONS.field_kwargs(),
+            description="New eaten portions (recipe entries in portions)",
+        ),
+    ] = None,
     date: Annotated[
         str | None, Field(description='Move to this day: YYYY-MM-DD, "today" or "yesterday"')
     ] = None,
 ) -> dict[str, Any]:
     day = _day(date)
     with _connection() as conn:
-        return diary.edit_entry(conn, entry_id, grams=grams, day=day)
+        return diary.edit_entry(conn, entry_id, grams=grams, day=day, portions=portions)
 
 
 def delete_entry(entry_id: int) -> dict[str, Any]:
