@@ -2,8 +2,8 @@
 
 An entry keeps a snapshot of its name and nutrients for the eaten amount (not per 100 g),
 taken when it is written: correcting the food or recipe later doesn't change past days. Nutrients are
-`None` (NULL) when unknown, never 0. Output numbers have one decimal; the database keeps
-full precision. Dates are Kyiv dates (`calories_mcp.dates`).
+`None` (NULL) when unknown, never 0. Output numbers have one decimal (portions two); the
+database keeps full precision. Dates are Kyiv dates (`calories_mcp.dates`).
 """
 
 import sqlite3
