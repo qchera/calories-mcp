@@ -1,0 +1,36 @@
+# Build context: only pyproject.toml, uv.lock, README.md, LICENSE and src/ are needed.
+.git
+.gitignore
+.github
+.venv
+.idea
+.vscode
+.pytest_cache
+.ruff_cache
+**/__pycache__
+*.pyc
+dist
+build
+*.egg-info
+
+# Secrets and personal data (the food diary) never enter the image or the build context.
+.env
+.env.*
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+**/*.db
+**/*.db-wal
+**/*.db-shm
+backups
+**/backups
+
+tests
+docs
+deploy
+Dockerfile
+.dockerignore
+CLAUDE.md

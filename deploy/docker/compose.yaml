@@ -1,0 +1,119 @@
+# calories-mcp on the Hetzner VPS (stage B, D4). Runbook: docs/deploy/hetzner.md.
+#
+#   docker compose -f deploy/docker/compose.yaml up -d --build
+#
+# Two containers on their own compose bridge network `calories-mcp` (not `internal`:
+# calories-mcp needs outbound internet for Open Food Facts and USDA FoodData Central), each
+# restartable on its own:
+# - `tailscale`: a separate tailnet node `calories-mcp` (tag:calories-mcp) that publishes
+#   https://calories-mcp.<tailnet>.ts.net through Tailscale Funnel (serve.json) and proxies to
+#   http://calories-mcp:8000 by compose DNS name. The server's own node `realbaza`, its
+#   tailscaled and the garmin-mcp node are not touched.
+# - `calories-mcp`: the HTTP server, listening on 0.0.0.0:8000 of its own container, i.e. on its
+#   address in the `calories-mcp` bridge network.
+# Who can reach <container IP>:8000:
+# - containers on other Docker networks (the site's `realbaza-web`, garmin-mcp's `garmin-mcp`):
+#   no, Docker isolates bridge networks from each other. Never attach this project to them;
+# - the host itself and host-network processes: yes, through the bridge. Expected: anyone with
+#   host access can read the database file anyway, and /mcp still needs the bearer token;
+# - the public IP: no. There is no `ports:` at all, so nothing is published and Docker's ufw
+#   bypass (which applies only to published ports) does not apply.
+#
+# No secrets in this file. Secrets live in env files the owner writes, root 600 in a root 700
+# dir: `deploy` is not in the docker group (that is root-equivalent), so compose runs under sudo
+# and its CLI reads env_file as root.
+#   /etc/calories-mcp/tailscale.env  TS_AUTHKEY
+#   /etc/calories-mcp/env            CALORIES_MCP_TOKEN, USDA_FDC_API_KEY
+
+name: calories-mcp
+
+services:
+  tailscale:
+    image: tailscale/tailscale:v1.106.4
+    # Container hostname must differ from the `calories-mcp` service: Docker maps a container's
+    # own hostname to its own IP in /etc/hosts, so `hostname: calories-mcp` here would make
+    # serve.json's http://calories-mcp:8000 dial this container itself (502; garmin-mcp hit
+    # this). The tailnet name is TS_HOSTNAME.
+    hostname: ts-calories-mcp
+    env_file:
+      - /etc/calories-mcp/tailscale.env
+    environment:
+      TS_HOSTNAME: calories-mcp
+      TS_STATE_DIR: /var/lib/tailscale
+      # Userspace networking (the image's default, set explicitly): no NET_ADMIN, no /dev/net/tun.
+      TS_USERSPACE: "true"
+      # Log in with TS_AUTHKEY only when the state volume has no node yet; restarts reuse the state.
+      TS_AUTH_ONCE: "true"
+      TS_EXTRA_ARGS: --advertise-tags=tag:calories-mcp
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      # A single-file mount is not re-read on change: after editing serve.json,
+      # `docker compose restart tailscale`.
+      - ./serve.json:/config/serve.json:ro
+    networks:
+      - calories-mcp
+    security_opt:
+      - no-new-privileges:true
+    # The default json-file driver has no size limit, and internet scanners hit the Funnel URL
+    # daily: cap each container's logs at 3 x 10 MB (~30 MB). A change here takes effect when
+    # the container is recreated (`up -d` does that when this config changes).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    mem_limit: 256m
+    pids_limit: 200
+    restart: unless-stopped
+
+  calories-mcp:
+    build: ../..
+    image: calories-mcp:local
+    networks:
+      - calories-mcp
+    env_file:
+      - /etc/calories-mcp/env
+    environment:
+      CALORIES_MCP_DB: /data/calories.db
+      # All interfaces of this container: the compose network and the host (via the bridge),
+      # not other Docker networks, not the public IP (no `ports:`). See the header.
+      CALORIES_MCP_HOST: 0.0.0.0
+      CALORIES_MCP_PORT: "8000"
+      # "Today" is computed in Europe/Kyiv in code (dates.KYIV); TZ makes the container's own
+      # clock (log timestamps, anything using local time) agree with it.
+      TZ: Europe/Kyiv
+    user: "10002:10002"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      # The only writable path: the DIRECTORY with the database, not the db file, because SQLite
+      # in WAL mode creates calories.db-wal and calories.db-shm next to it. Dir 700, owned by
+      # 10002:10002; must exist (no auto-create as root, which the server could not write to).
+      - type: bind
+        source: /var/lib/calories-mcp
+        target: /data
+        bind:
+          create_host_path: false
+    # Every scanner request is a 401 line here: cap the logs at 3 x 10 MB (~30 MB), as for
+    # `tailscale` above.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    mem_limit: 256m
+    pids_limit: 128
+    restart: unless-stopped
+
+networks:
+  calories-mcp:
+    driver: bridge
+
+volumes:
+  tailscale-state:
