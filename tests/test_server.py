@@ -324,3 +324,68 @@ def test_duplicate_recipe_name_reaches_the_model():
 
     assert result.is_error
     assert f'Recipe {first["id"]} "Борщ" already has this name' in result_text(result)
+
+
+def db_state(tmp_db) -> dict:
+    """Everything a rejected call could have written: row counts and the amounts of row 1."""
+    with closing(db.connect(tmp_db)) as conn:
+        return {
+            table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table}")]
+            for table in ("foods", "recipes", "recipe_items", "entries")
+        }
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("log", {"items": [{"recipe_id": 1, "portions": "Infinity"}]}),
+        ("log", {"items": [{"recipe_id": 1, "grams": "Infinity"}]}),
+        ("log", {"items": [{"food_id": 1, "grams": "Infinity"}]}),
+        ("log", {"items": [{"food_id": 1, "servings": "Infinity"}]}),
+        ("log", {"items": [{"food_id": 1, "grams": "NaN"}]}),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1}], "portions": "Infinity"},
+        ),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": "Infinity"}], "portions": 1},
+        ),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1}], "cooked_weight_g": "Infinity"},
+        ),
+        ("update_recipe", {"recipe_id": 1, "portions": "Infinity"}),
+        ("update_recipe", {"recipe_id": 1, "cooked_weight_g": "NaN"}),
+        ("save_food", save_food_args("Сіль", "Infinity", 0, 0, 0)),
+        ("save_food", save_food_args("Сіль", 0, 0, 0, 0, serving_g="Infinity")),
+        ("update_food", {"food_id": 1, "protein": "Infinity"}),
+        ("update_food", {"food_id": 1, "serving_g": "NaN"}),
+        ("edit_entry", {"entry_id": 1, "grams": "Infinity"}),
+        ("edit_entry", {"entry_id": 2, "portions": "Infinity"}),
+    ],
+)
+def test_infinite_or_nan_amounts_are_a_tool_error_and_write_nothing(tmp_db, name, arguments):
+    """Lax mode turns "Infinity" into inf, which passes gt=0 and the database CHECKs and
+    makes totals inf (not valid JSON); NaN already fails gt=0 and is a regression guard.
+    Food 1 (serving 40 g), recipe 1 (2 portions, 1000 g cooked), entries 1 (grams) and
+    2 (portions) exist, so every call would succeed with a finite amount."""
+    mcp = server.build_server()
+    food_args = save_food_args("Капеліні", 359, 12.5, 2, 71, serving_g=40)
+    food = payload(call(mcp, "save_food", food_args))["id"]
+    recipe = {
+        "name": "Капеліні",
+        "items": [{"food_id": food, "grams": 500}],
+        "portions": 2,
+        "cooked_weight_g": 1000,
+    }
+    recipe_id = payload(call(mcp, "save_recipe", recipe))["id"]
+    for item in ({"food_id": food, "grams": 100}, {"recipe_id": recipe_id, "portions": 1}):
+        payload(call(mcp, "log", {"items": [item]}))
+    before = db_state(tmp_db)
+
+    result = call(mcp, name, arguments)
+
+    assert result.is_error, result_text(result)
+    assert db_state(tmp_db) == before
+    assert payload(call(mcp, "get_day", {}))["totals"]["kcal"] == 359 + 897.5

@@ -15,7 +15,15 @@ from pydantic import BaseModel, Field, model_validator
 
 from calories_mcp.dates import KYIV, diary_stamp, now_kyiv, today
 from calories_mcp.errors import CaloriesError
-from calories_mcp.library import MACROS, food_row, macros, round1, round_portions, scaled
+from calories_mcp.library import (
+    MACROS,
+    check_finite,
+    food_row,
+    macros,
+    round1,
+    round_portions,
+    scaled,
+)
 from calories_mcp.recipes import recipe_row, recipe_totals
 
 WEEK_DAYS = 7
@@ -28,13 +36,22 @@ class LogItem(BaseModel):
     food_id: int | None = Field(default=None, description="id from find_food or save_food")
     recipe_id: int | None = Field(default=None, description="id from find_recipe or save_recipe")
     grams: float | None = Field(
-        default=None, gt=0, description="Eaten grams of the food, or of the cooked dish"
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description="Eaten grams of the food, or of the cooked dish",
     )
     servings: float | None = Field(
-        default=None, gt=0, description="Eaten servings; only for a food with serving_g"
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description="Eaten servings; only for a food with serving_g",
     )
     portions: float | None = Field(
-        default=None, gt=0, description="Eaten portions; only for a recipe with portions"
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description="Eaten portions; only for a recipe with portions",
     )
 
     @model_validator(mode="after")
@@ -94,6 +111,8 @@ def _get_entry(conn: sqlite3.Connection, entry_id: int) -> sqlite3.Row:
 def _entry_values(conn: sqlite3.Connection, item: LogItem) -> dict[str, Any]:
     """The `entries` columns of one item besides the dates, by name: its id, amount, name and
     the nutrient snapshot of the eaten amount (a column left out is NULL)."""
+    for field in ("grams", "servings", "portions"):
+        check_finite(field, getattr(item, field))
     if item.food_id is not None:
         food = food_row(conn, item.food_id)
         grams = item.grams
@@ -183,6 +202,7 @@ def edit_entry(
     if grams is not None and portions is not None:
         raise CaloriesError("Give grams or portions, not both")
     for field, value in (("grams", grams), ("portions", portions)):
+        check_finite(field, value)
         if value is not None and value <= 0:
             raise CaloriesError(f"{field} must be greater than 0")
     now = now or now_kyiv()

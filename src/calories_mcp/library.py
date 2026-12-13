@@ -9,6 +9,7 @@ brand, and aliases are stored as keys already. The food's own name is not stored
 alias: a renamed food would keep its old name as a stale alias.
 """
 
+import math
 import sqlite3
 from collections.abc import Iterable
 from typing import Any, Literal, get_args
@@ -34,6 +35,13 @@ def round1(value: float | None) -> float | None:
 def round_portions(value: float | None) -> float | None:
     """Portions for output: two decimals, so a quarter portion shows as 0.25, not 0.2."""
     return None if value is None else round(value, 2)
+
+
+def check_finite(field: str, value: float | None) -> None:
+    """A CaloriesError for inf or NaN: they pass `> 0` / `>= 0` checks (or are stored as
+    NULL) and would make every total inf."""
+    if value is not None and not math.isfinite(value):
+        raise CaloriesError(f"{field} must be a finite number")
 
 
 def macros(row: sqlite3.Row) -> Nutrients:
@@ -76,6 +84,8 @@ def _clean(text: str | None) -> str | None:
 def _check_values(values: dict[str, Any]) -> None:
     if "name" in values and values["name"] is None:
         raise CaloriesError("A name can't be empty")
+    for field in (*MACROS, "serving_g"):
+        check_finite(field, values.get(field))
     for field in MACROS:
         if values.get(field) is not None and values[field] < 0:
             raise CaloriesError(f"{field} can't be negative")

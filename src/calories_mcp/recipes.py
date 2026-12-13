@@ -18,6 +18,7 @@ from calories_mcp.errors import CaloriesError
 from calories_mcp.library import (
     MACROS,
     Nutrients,
+    check_finite,
     food_row,
     macros,
     round1,
@@ -34,7 +35,9 @@ class RecipeItem(BaseModel):
     """One ingredient: a library food and its raw grams in the whole pot."""
 
     food_id: int = Field(description="id from find_food or save_food")
-    grams: float = Field(gt=0, description="Grams of this food in the whole pot")
+    grams: float = Field(
+        gt=0, allow_inf_nan=False, description="Grams of this food in the whole pot"
+    )
 
 
 def recipe_row(conn: sqlite3.Connection, recipe_id: int) -> sqlite3.Row:
@@ -112,6 +115,8 @@ def _recipe_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _check_amounts(portions: float | None, cooked_weight_g: float | None) -> None:
+    check_finite("portions", portions)
+    check_finite("cooked_weight_g", cooked_weight_g)
     if portions is not None and portions <= 0:
         raise CaloriesError("portions must be greater than 0")
     if cooked_weight_g is not None and cooked_weight_g <= 0:
@@ -124,6 +129,7 @@ def _check_items(conn: sqlite3.Connection, items: Sequence[RecipeItem]) -> None:
     seen: set[int] = set()
     for item in items:
         food = food_row(conn, item.food_id)  # Unknown id -> CaloriesError.
+        check_finite("grams", item.grams)
         if item.food_id in seen:
             raise CaloriesError(
                 f'Food {item.food_id} "{food["name"]}" is listed twice: give it once, '

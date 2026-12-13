@@ -1,6 +1,7 @@
 """Recipes: save, update, find, and logging a recipe by portion or by grams of the cooked
 dish (temporary database, synthetic foods)."""
 
+import math
 import socket
 
 import pytest
@@ -356,3 +357,52 @@ def test_find_recipe_puts_an_exact_name_first(conn, capellini):
 
 def test_find_recipe_without_recipes_is_empty(conn):
     assert recipes.find_recipe(conn) == []
+
+
+@pytest.mark.parametrize(
+    "fields", [{"portions": math.inf}, {"portions": math.nan}, {"cooked_weight_g": math.inf}]
+)
+def test_save_and_update_recipe_reject_non_finite_amounts(conn, pasta, capellini, fields):
+    """For direct callers: inf portions would make per_portion 0 kcal."""
+    field = next(iter(fields))
+
+    with pytest.raises(CaloriesError, match=f"{field} must be a finite number"):
+        recipes.save_recipe(conn, name="Пиріг", items=items((capellini, 100)), **fields)
+    with pytest.raises(CaloriesError, match=f"{field} must be a finite number"):
+        recipes.update_recipe(conn, pasta["id"], **fields)
+
+    assert conn.execute("SELECT count(*) FROM recipes").fetchone()[0] == 1
+    assert recipes.get_recipe(conn, pasta["id"]) == pasta
+
+
+def test_recipe_rejects_non_finite_ingredient_grams(conn, capellini):
+    bad = [RecipeItem.model_construct(food_id=capellini, grams=math.inf)]
+
+    with pytest.raises(CaloriesError, match="grams must be a finite number"):
+        recipes.save_recipe(conn, name="Пиріг", items=bad, portions=1)
+    assert conn.execute("SELECT count(*) FROM recipe_items").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"portions": math.inf},
+        {"portions": math.nan},
+        {"grams": math.inf},
+    ],
+)
+def test_log_rejects_non_finite_recipe_amounts(conn, pasta, item):
+    """`model_construct` skips the pydantic checks, as a direct caller could."""
+    bad = LogItem.model_construct(recipe_id=pasta["id"], **item)
+
+    with pytest.raises(CaloriesError, match=f"{next(iter(item))} must be a finite number"):
+        diary.log(conn, [bad], None, NOW)
+    assert conn.execute("SELECT count(*) FROM entries").fetchone()[0] == 0
+
+
+def test_edit_entry_rejects_non_finite_portions(conn, pasta):
+    entry = log(conn, {"recipe_id": pasta["id"], "portions": 1})["logged"][0]
+
+    with pytest.raises(CaloriesError, match="portions must be a finite number"):
+        diary.edit_entry(conn, entry["id"], portions=math.inf, now=NOW)
+    assert db_entry(conn, entry["id"])["portions"] == 1

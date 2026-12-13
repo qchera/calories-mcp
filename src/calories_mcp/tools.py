@@ -20,13 +20,18 @@ from calories_mcp.library import Source
 from calories_mcp.recipes import RecipeItem
 
 Per100 = Annotated[
-    float | None, Field(ge=0, description="Per 100 g; null if unknown (never guess 0)")
+    float | None,
+    Field(ge=0, allow_inf_nan=False, description="Per 100 g; null if unknown (never guess 0)"),
 ]
 # update_food: null means "keep the current value", not "unknown".
-NewPer100 = Annotated[float | None, Field(ge=0, description="Per 100 g")]
-Portions = Annotated[float | None, Field(gt=0, description="How many portions the whole pot makes")]
+NewPer100 = Annotated[float | None, Field(ge=0, allow_inf_nan=False, description="Per 100 g")]
+Portions = Annotated[
+    float | None,
+    Field(gt=0, allow_inf_nan=False, description="How many portions the whole pot makes"),
+]
 CookedWeight = Annotated[
-    float | None, Field(gt=0, description="Weight of the whole cooked dish in grams")
+    float | None,
+    Field(gt=0, allow_inf_nan=False, description="Weight of the whole cooked dish in grams"),
 ]
 DateArg = Annotated[
     str | None, Field(description='YYYY-MM-DD, "today" or "yesterday" (Kyiv); default today')
@@ -53,7 +58,9 @@ def save_food(
     ],
     brand: str | None = None,
     barcode: str | None = None,
-    serving_g: Annotated[float | None, Field(gt=0, description="One serving in grams")] = None,
+    serving_g: Annotated[
+        float | None, Field(gt=0, allow_inf_nan=False, description="One serving in grams")
+    ] = None,
     source_ref: Annotated[str | None, Field(description="OFF code or USDA FDC id")] = None,
     verified: Annotated[bool, Field(description="The owner checked it against the label")] = False,
     aliases: Annotated[
@@ -87,7 +94,7 @@ def update_food(
     protein: NewPer100 = None,
     fat: NewPer100 = None,
     carbs: NewPer100 = None,
-    serving_g: Annotated[float | None, Field(gt=0)] = None,
+    serving_g: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
     source: Source | None = None,
     source_ref: str | None = None,
     verified: bool | None = None,
@@ -170,9 +177,14 @@ def log(
 
 def edit_entry(
     entry_id: int,
-    grams: Annotated[float | None, Field(gt=0, description="New eaten grams")] = None,
+    grams: Annotated[
+        float | None, Field(gt=0, allow_inf_nan=False, description="New eaten grams")
+    ] = None,
     portions: Annotated[
-        float | None, Field(gt=0, description="New eaten portions (recipe entries in portions)")
+        float | None,
+        Field(
+            gt=0, allow_inf_nan=False, description="New eaten portions (recipe entries in portions)"
+        ),
     ] = None,
     date: Annotated[
         str | None, Field(description='Move to this day: YYYY-MM-DD, "today" or "yesterday"')

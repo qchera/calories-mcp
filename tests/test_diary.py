@@ -1,5 +1,6 @@
 """The diary: log, edit, delete, day and week totals (temporary database, synthetic foods)."""
 
+import math
 from datetime import UTC, date, datetime
 
 import pytest
@@ -318,3 +319,22 @@ def test_moving_an_earlier_entry_to_today_keeps_its_time(conn, granola):
     moved = diary.edit_entry(conn, entry["id"], day=TODAY, now=NOW)["entry"]
 
     assert (moved["date"], moved["time"]) == ("2026-12-13", "08:00")
+
+
+@pytest.mark.parametrize("item", [{"grams": math.inf}, {"grams": math.nan}, {"servings": math.inf}])
+def test_log_rejects_non_finite_food_amounts(conn, granola, item):
+    """`model_construct` skips the pydantic checks, as a direct caller could."""
+    bad = LogItem.model_construct(food_id=granola, **item)
+
+    with pytest.raises(CaloriesError, match=f"{next(iter(item))} must be a finite number"):
+        diary.log(conn, [bad], None, NOW)
+    assert diary.get_day(conn, TODAY)["entries"] == []
+
+
+@pytest.mark.parametrize("grams", [math.inf, math.nan])
+def test_edit_entry_rejects_non_finite_grams(conn, granola, grams):
+    entry = log(conn, {"food_id": granola, "grams": 100})["logged"][0]
+
+    with pytest.raises(CaloriesError, match="grams must be a finite number"):
+        diary.edit_entry(conn, entry["id"], grams=grams, now=NOW)
+    assert diary.get_day(conn, TODAY)["entries"] == [entry]

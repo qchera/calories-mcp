@@ -1,5 +1,7 @@
 """The food library: save, update and find (temporary database, synthetic foods)."""
 
+import math
+
 import pytest
 
 from calories_mcp import library
@@ -41,6 +43,24 @@ def test_unknown_macro_is_stored_as_null_not_zero(conn):
 def test_save_food_rejects_bad_values(conn, fields, message):
     with pytest.raises(CaloriesError, match=message):
         save(conn, **fields)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"kcal": math.inf}, {"protein": math.nan}, {"serving_g": math.inf}, {"serving_g": math.nan}],
+)
+def test_non_finite_values_are_rejected_and_write_nothing(conn, fields):
+    """For direct callers: the tools' `allow_inf_nan=False` does not protect them."""
+    food = save(conn)
+    field = next(iter(fields))
+
+    with pytest.raises(CaloriesError, match=f"{field} must be a finite number"):
+        save(conn, name="Сіль", **fields)
+    with pytest.raises(CaloriesError, match=f"{field} must be a finite number"):
+        library.update_food(conn, food["id"], fields)
+
+    assert conn.execute("SELECT count(*) FROM foods").fetchone()[0] == 1
+    assert library.find_food(conn, query="гранола")[0] == food
 
 
 def test_duplicate_barcode_names_the_existing_food(conn):
