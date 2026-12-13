@@ -39,6 +39,17 @@ def fingerprint(path: Path) -> tuple[str, int]:
     return hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns
 
 
+def names(directory: Path) -> list[str]:
+    return sorted(path.name for path in directory.iterdir())
+
+
+def seed(directory: Path, days, content: bytes = b"old") -> None:
+    """Earlier daily backups (fake content) for the given days; creates `directory`."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for day in days:
+        (directory / backup.backup_name(day)).write_bytes(content)
+
+
 @pytest.fixture
 def diary_db(conn, tmp_db):
     """The test database with two synthetic foods and three entries today."""
@@ -52,6 +63,16 @@ def diary_db(conn, tmp_db):
 @pytest.fixture
 def backups(tmp_path) -> Path:
     return tmp_path / "backups"
+
+
+@pytest.fixture
+def frozen_now(monkeypatch):
+    """`frozen_now(moment)`: the Kyiv clock stands at `moment` (an aware datetime)."""
+
+    def freeze(moment: datetime = NOW) -> None:
+        monkeypatch.setattr(dates, "now_kyiv", lambda: moment.astimezone(dates.KYIV))
+
+    return freeze
 
 
 def test_the_copy_holds_the_same_diary_and_schema(conn, diary_db, backups):
@@ -72,10 +93,9 @@ def test_the_copy_is_a_checked_standalone_file(diary_db, backups):
 
     header = final.read_bytes()[:100]
     assert header[18:20] == b"\x01\x01"
-    assert sorted(path.name for path in backups.iterdir()) == [final.name]
+    assert names(backups) == [final.name]
     with closing(open_copy(final)) as copy:
         assert copy.execute("PRAGMA integrity_check").fetchall()[0][0] == "ok"
-        assert copy.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
 
 
 def test_a_copy_during_an_open_write_transaction_is_the_committed_state(conn, diary_db, backups):
@@ -144,16 +164,14 @@ def test_file_mode_600_and_new_directory_mode_700(diary_db, backups):
     assert stat.S_IMODE(backups.stat().st_mode) == 0o700
 
 
-def test_the_file_is_named_by_the_kyiv_date(diary_db, monkeypatch):
-    """22:30 UTC on 12 December is 00:30 on 13 December in Kyiv: the 13th's file."""
-    late = datetime(2026, 12, 12, 22, 30, tzinfo=UTC)
-    monkeypatch.setattr(dates, "now_kyiv", lambda: late.astimezone(dates.KYIV))
+def test_the_file_is_named_by_the_kyiv_date(diary_db, frozen_now):
+    """22:30 UTC on 12 December is 00:30 on 13 December in Kyiv: the 13th's file, in the default
+    directory next to the database."""
+    frozen_now(datetime(2026, 12, 12, 22, 30, tzinfo=UTC))
 
     backup.main([])
 
-    assert [path.name for path in (diary_db.parent / "backups").iterdir()] == [
-        "calories-2026-12-13.db"
-    ]
+    assert names(diary_db.parent / "backups") == ["calories-2026-12-13.db"]
 
 
 def test_a_second_run_on_the_same_day_replaces_that_days_file(conn, diary_db, backups):
@@ -164,7 +182,7 @@ def test_a_second_run_on_the_same_day_replaces_that_days_file(conn, diary_db, ba
 
     assert second == first
     assert removed == []
-    assert sorted(path.name for path in backups.iterdir()) == [first.name]
+    assert names(backups) == [first.name]
     with closing(open_copy(second)) as copy:
         assert len(diary.get_day(copy, TODAY)["entries"]) == 4
 
@@ -181,10 +199,8 @@ FOREIGN = [
 
 
 def test_rotation_keeps_the_14_newest_and_never_touches_other_files(diary_db, backups):
-    backups.mkdir()
     old_days = [TODAY - timedelta(days=n) for n in range(1, 21)]  # 20 older daily files
-    for day in old_days:
-        (backups / backup.backup_name(day)).write_bytes(b"old")
+    seed(backups, old_days)
     for name in FOREIGN:
         (backups / name).write_text("foreign")
     (backups / "calories-2026-01-04.db").mkdir()  # a directory with a daily name
@@ -211,17 +227,13 @@ def test_rotation_keeps_the_14_newest_and_never_touches_other_files(diary_db, ba
 
 def test_rotation_never_removes_the_file_just_written(diary_db, backups):
     """Misdated newer files (a wrong clock earlier) must not push today's copy out."""
-    backups.mkdir()
-    for n in range(1, 4):
-        (backups / backup.backup_name(TODAY + timedelta(days=n))).write_bytes(b"future")
+    seed(backups, [TODAY + timedelta(days=n) for n in range(1, 4)], content=b"future")
 
     final, removed = backup.make_backup(diary_db, backups, keep=1, day=TODAY)
 
     assert final.exists()
     assert len(removed) == 2
-    assert sorted(path.name for path in backups.iterdir()) == sorted(
-        [final.name, backup.backup_name(TODAY + timedelta(days=3))]
-    )
+    assert names(backups) == sorted([final.name, backup.backup_name(TODAY + timedelta(days=3))])
 
 
 def test_a_missing_source_fails_and_creates_nothing(tmp_path, monkeypatch, capsys):
@@ -260,12 +272,10 @@ def test_a_failed_integrity_check_leaves_no_file(tmp_path, monkeypatch, capsys):
     assert list((tmp_path / "backups").iterdir()) == []
 
 
-def test_main_logs_name_size_and_removed_count_but_no_diary_content(diary_db, monkeypatch, capsys):
-    monkeypatch.setattr(dates, "now_kyiv", lambda: NOW.astimezone(dates.KYIV))
+def test_main_logs_name_size_and_removed_count_but_no_diary_content(diary_db, frozen_now, capsys):
+    frozen_now()
     backups = diary_db.parent / "backups"
-    backups.mkdir()
-    for n in range(1, 16):
-        (backups / backup.backup_name(TODAY - timedelta(days=n))).write_bytes(b"old")
+    seed(backups, [TODAY - timedelta(days=n) for n in range(1, 16)])
 
     backup.main(["--dir", str(backups)])
 
@@ -278,21 +288,15 @@ def test_main_logs_name_size_and_removed_count_but_no_diary_content(diary_db, mo
         assert secret not in out.err.lower()
 
 
-def test_keep_and_default_directory_come_from_the_command_line(diary_db, monkeypatch, tmp_path):
-    monkeypatch.setattr(dates, "now_kyiv", lambda: NOW.astimezone(dates.KYIV))
+def test_keep_and_directory_come_from_the_command_line(diary_db, frozen_now, tmp_path):
+    frozen_now()
     elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    for n in range(1, 5):
-        (elsewhere / backup.backup_name(TODAY - timedelta(days=n))).write_bytes(b"old")
+    seed(elsewhere, [TODAY - timedelta(days=n) for n in range(1, 5)])
 
     backup.main(["--dir", str(elsewhere), "--keep", "2"])
 
-    assert sorted(path.name for path in elsewhere.iterdir()) == [
-        "calories-2026-12-12.db",
-        "calories-2026-12-13.db",
-    ]
+    assert names(elsewhere) == ["calories-2026-12-12.db", "calories-2026-12-13.db"]
     assert not (diary_db.parent / "backups").exists()
-    assert backup.default_backup_dir(Path("/data/calories.db")) == Path("/data/backups")
 
 
 @pytest.mark.parametrize("keep", ["0", "-1", "x"])
@@ -321,9 +325,8 @@ def test_the_source_is_opened_read_only(diary_db, backups, monkeypatch):
 
     backup.make_backup(diary_db, backups, day=TODAY)
 
-    sources = [name for name, _ in opened if Path(name.split("?")[0]).name == diary_db.name]
-    assert opened[0] == (f"{diary_db.resolve().as_uri()}?mode=ro", True)
-    assert sources == [opened[0][0]]
+    sources = [call for call in opened if Path(call[0].split("?")[0]).name == diary_db.name]
+    assert sources == [(f"{diary_db.resolve().as_uri()}?mode=ro", True)]
 
 
 def test_a_backup_never_overwrites_the_database_itself(tmp_path):
@@ -336,4 +339,4 @@ def test_a_backup_never_overwrites_the_database_itself(tmp_path):
         backup.make_backup(source, tmp_path, day=TODAY)
 
     assert fingerprint(source) == before
-    assert sorted(path.name for path in tmp_path.iterdir()) == [source.name]
+    assert names(tmp_path) == [source.name]

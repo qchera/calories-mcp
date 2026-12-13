@@ -6,6 +6,7 @@ import functools
 import json
 import re
 import textwrap
+import tomllib
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
@@ -262,12 +263,12 @@ def test_the_runbook_never_puts_the_token_in_command_arguments():
 
 
 def unit_settings(text: str) -> dict[str, dict[str, list[str]]]:
-    """A systemd unit as {section: {key: [values]}}, without comments."""
+    """A systemd unit as {section: {key: [values]}}, without `#` and `;` comments."""
     sections: dict[str, dict[str, list[str]]] = {}
     current = None
-    for line in text.splitlines():
+    for line in without_comments(text).splitlines():
         line = line.strip()
-        if not line or line.startswith(("#", ";")):
+        if not line or line.startswith(";"):
             continue
         if line.startswith("[") and line.endswith("]"):
             current = sections.setdefault(line[1:-1], {})
@@ -279,10 +280,9 @@ def unit_settings(text: str) -> dict[str, dict[str, list[str]]]:
 
 
 def test_the_backup_service_runs_a_one_off_container_of_the_server_service():
-    """`docker compose run --rm` inherits the calories-mcp service's hardening and /data bind;
-    `--no-deps` leaves the server and the sidecar alone; the entrypoint is the backup, not the
-    HTTP server."""
-    service = unit_settings(BACKUP_SERVICE)["Service"]
+    """Why each part of the command: the header comment of calories-mcp-backup.service."""
+    unit = unit_settings(BACKUP_SERVICE)
+    service = unit["Service"]
     compose = "/opt/calories-mcp/deploy/docker/compose.yaml"
 
     assert service["Type"] == ["oneshot"]
@@ -292,14 +292,14 @@ def test_the_backup_service_runs_a_one_off_container_of_the_server_service():
     assert service["ExecStart"] == [f"/usr/bin/docker compose -f {compose} {run}"]
     assert SERVER in service_names(COMPOSE_TEXT)
     assert (ROOT / compose.removeprefix("/opt/calories-mcp/")) == COMPOSE
-    assert "Requires=docker.service" in BACKUP_SERVICE
-    assert "After=docker.service" in BACKUP_SERVICE
+    assert unit["Unit"]["Requires"] == ["docker.service"]
+    assert unit["Unit"]["After"] == ["docker.service"]
 
 
 def test_the_backup_entrypoint_is_a_packaged_script():
-    pyproject = (ROOT / "pyproject.toml").read_text()
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
 
-    assert f'{backup.PROG} = "calories_mcp.backup:main"' in pyproject
+    assert pyproject["project"]["scripts"][backup.PROG] == "calories_mcp.backup:main"
 
 
 def test_the_backup_timer_runs_daily_in_kyiv_and_catches_up():

@@ -30,6 +30,20 @@ def db_path() -> Path:
     return Path(os.environ.get(DB_ENV) or DEFAULT_DB_PATH).expanduser()
 
 
+def private_dir(path: Path) -> bool:
+    """Create the directory `path` (and its parents) with mode 700; True if this call created it.
+
+    False if something already exists at `path`: it is left as it is (maybe another process
+    created it a moment ago, maybe the owner chose it), and it may not even be a directory.
+    """
+    try:
+        path.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        return False
+    path.chmod(0o700)  # mkdir's mode is masked by umask.
+    return True
+
+
 def connect(path: Path | None = None) -> sqlite3.Connection:
     """Open the database (creating its directory, mode 700, if missing) and set it up.
 
@@ -37,12 +51,7 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     database is waited for up to `BUSY_TIMEOUT_S`.
     """
     path = path or db_path()
-    try:
-        path.parent.mkdir(mode=0o700, parents=True)
-    except FileExistsError:
-        pass  # Already there, maybe created by another process a moment ago: not ours to chmod.
-    else:
-        path.parent.chmod(0o700)  # mkdir's mode is masked by umask.
+    private_dir(path.parent)
     conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_S)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")

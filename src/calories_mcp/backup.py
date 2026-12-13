@@ -10,11 +10,15 @@ as `sqlite3 .backup`): one step, under a read transaction, so it is the last com
 while the server writes; uncommitted changes are not in it. Then the copy is switched to
 `journal_mode=DELETE` (a standalone file, no `-wal` needed), checked with
 `PRAGMA integrity_check`, and atomically renamed to `calories-YYYY-MM-DD.db` (the Kyiv date) in
-the backup directory. A second run on the same day replaces that day's file. Files are mode 600,
-a directory created here mode 700.
+the backup directory. A second run on the same day replaces that day's file.
 
-Rotation keeps the newest `--keep` files named exactly `calories-YYYY-MM-DD.db` (a real date);
-any other file in the directory is never touched, nor is the file just written.
+Modes: the backup file is 600; the backup directory, if this run creates it, 700 (an existing
+one is left as it is).
+
+Rotation keeps the newest `--keep` (at least 1) daily backups: regular files, not links, named
+exactly `calories-YYYY-MM-DD.db` with a real date (not `2026-13-45`), newest by name. Any other
+entry in the directory is never touched, nor is the file just written, even if misdated files
+sort after it.
 
 Logs go to stderr: file name, size and how many old copies were removed. Never diary content.
 """
@@ -52,14 +56,9 @@ def default_backup_dir(source: Path) -> Path:
 
 
 def _make_dir(path: Path) -> None:
-    """Create the backup directory with mode 700 if missing; an existing one is left as it is."""
-    try:
-        path.mkdir(mode=0o700, parents=True)
-    except FileExistsError:
-        if not path.is_dir():
-            raise BackupError(f"backup path is not a directory: {path}") from None
-    else:
-        path.chmod(0o700)  # mkdir's mode is masked by umask.
+    """The backup directory, created if missing (modes: module docstring)."""
+    if not db.private_dir(path) and not path.is_dir():
+        raise BackupError(f"backup path is not a directory: {path}")
 
 
 def _copy(source: Path, target: Path) -> None:
@@ -78,29 +77,29 @@ def _copy(source: Path, target: Path) -> None:
             raise BackupError(f"integrity check of the copy failed ({len(result)} problem(s))")
 
 
-def rotate(directory: Path, keep: int, protect: Path) -> list[Path]:
-    """Delete all but the newest `keep` daily backups in `directory`; return what was removed.
+def _is_daily(entry: Path) -> bool:
+    """A daily backup as the rotation rules (module docstring) define it."""
+    match = _BACKUP_NAME.fullmatch(entry.name)
+    if not match or entry.is_symlink() or not entry.is_file():
+        return False
+    try:
+        date.fromisoformat(match.group(1))
+    except ValueError:
+        return False
+    return True
 
-    Only regular files named `calories-YYYY-MM-DD.db` with a real date count; `protect` (the file
-    just written) is never removed, even if misdated files sort after it.
-    """
-    daily = []
-    for entry in directory.iterdir():
-        match = _BACKUP_NAME.fullmatch(entry.name)
-        if not match or entry.is_symlink() or not entry.is_file():
-            continue
-        try:
-            date.fromisoformat(match.group(1))
-        except ValueError:
-            continue
-        daily.append(entry)
-    daily.sort(key=lambda path: path.name, reverse=True)
-    removed = []
-    for old in daily[keep:]:
-        if old == protect:
-            continue
+
+def rotate(directory: Path, keep: int, protect: Path) -> list[Path]:
+    """Delete all but the newest `keep` daily backups in `directory`, never `protect` (the file
+    just written); return what was removed. Rules: module docstring."""
+    daily = sorted(
+        (entry for entry in directory.iterdir() if _is_daily(entry)),
+        key=lambda path: path.name,
+        reverse=True,
+    )
+    removed = [old for old in daily[keep:] if old != protect]
+    for old in removed:
         old.unlink()
-        removed.append(old)
     return removed
 
 
@@ -110,6 +109,7 @@ def make_backup(
     """Back up `source` into `directory` as `calories-<day>.db` (default: today in Kyiv), then
     rotate. Returns (the backup file, the removed old ones). BackupError if no backup was made;
     then nothing is left behind (no temp file, no directory if the source is missing)."""
+    # Also checked by `--keep` (exit 2, argparse): this guard is for library callers.
     if keep < 1:
         raise BackupError("keep must be at least 1")
     if not source.is_file():
