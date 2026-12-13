@@ -1,4 +1,4 @@
-"""Checks of the Docker deploy files (B2), as plain text: no YAML parser is installed, and none is
+"""Checks of the deploy files (Docker, B2; systemd backup units, B3), as plain text: no YAML parser is installed, and none is
 added for this (CLAUDE.md: ask before adding a dependency). The reasons behind each setting are
 in the comments of deploy/docker/compose.yaml and in docs/deploy/hetzner.md."""
 
@@ -6,13 +6,14 @@ import functools
 import json
 import re
 import textwrap
+import tomllib
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 import pytest
 
-from calories_mcp import dates, db, remote, usda
+from calories_mcp import backup, dates, db, remote, usda
 
 ROOT = Path(__file__).parent.parent
 COMPOSE = ROOT / "deploy" / "docker" / "compose.yaml"
@@ -21,6 +22,9 @@ SERVE = json.loads((ROOT / "deploy" / "docker" / "serve.json").read_text())
 DOCKERFILE = (ROOT / "Dockerfile").read_text()
 DOCKERIGNORE = (ROOT / ".dockerignore").read_text()
 RUNBOOK = ROOT / "docs" / "deploy" / "hetzner.md"
+SYSTEMD = ROOT / "deploy" / "systemd"
+BACKUP_SERVICE = (SYSTEMD / "calories-mcp-backup.service").read_text()
+BACKUP_TIMER = (SYSTEMD / "calories-mcp-backup.timer").read_text()
 SERVER, SIDECAR = "calories-mcp", "tailscale"
 SERVICES = [SIDECAR, SERVER]
 
@@ -256,3 +260,115 @@ def test_the_runbook_never_puts_the_token_in_command_arguments():
         if in_argv.search(line)
     ]
     assert not offending, f"{RUNBOOK} passes the token in argv:\n" + "\n".join(offending)
+
+
+def unit_settings(text: str) -> dict[str, dict[str, list[str]]]:
+    """A systemd unit as {section: {key: [values]}}, without `#` and `;` comments."""
+    sections: dict[str, dict[str, list[str]]] = {}
+    current = None
+    for line in without_comments(text).splitlines():
+        line = line.strip()
+        if not line or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = sections.setdefault(line[1:-1], {})
+            continue
+        key, _, value = line.partition("=")
+        assert current is not None, f"setting outside a section: {line}"
+        current.setdefault(key.strip(), []).append(value.strip())
+    return sections
+
+
+def test_the_backup_service_runs_a_one_off_container_of_the_server_service():
+    """Why each part of the command: the header comment of calories-mcp-backup.service."""
+    unit = unit_settings(BACKUP_SERVICE)
+    service = unit["Service"]
+    compose = "/opt/calories-mcp/deploy/docker/compose.yaml"
+
+    assert service["Type"] == ["oneshot"]
+    assert service["WorkingDirectory"] == ["/opt/calories-mcp"]
+    assert service.get("User", ["root"]) == ["root"]
+    run = f"run --rm --no-deps --entrypoint {backup.PROG} {SERVER}"
+    assert service["ExecStart"] == [f"/usr/bin/docker compose -f {compose} {run}"]
+    assert SERVER in service_names(COMPOSE_TEXT)
+    assert (ROOT / compose.removeprefix("/opt/calories-mcp/")) == COMPOSE
+    assert unit["Unit"]["Requires"] == ["docker.service"]
+    assert unit["Unit"]["After"] == ["docker.service"]
+
+
+def test_the_backup_entrypoint_is_a_packaged_script():
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+
+    assert pyproject["project"]["scripts"][backup.PROG] == "calories_mcp.backup:main"
+
+
+def test_the_backup_timer_runs_daily_in_kyiv_and_catches_up():
+    timer = unit_settings(BACKUP_TIMER)
+
+    (calendar,) = timer["Timer"]["OnCalendar"]
+    assert re.fullmatch(r"\*-\*-\* 0[0-9]:[0-5][0-9]:00 " + re.escape(str(dates.KYIV)), calendar)
+    assert timer["Timer"]["Persistent"] == ["true"]
+    assert timer["Timer"]["RandomizedDelaySec"]
+    assert timer["Install"]["WantedBy"] == ["timers.target"]
+    assert "Unit" not in timer["Timer"]  # the same-named .service is the default
+
+
+@pytest.mark.parametrize("text", [BACKUP_SERVICE, BACKUP_TIMER], ids=["service", "timer"])
+def test_the_backup_units_hold_no_secrets(text):
+    """No secret names or values, no env files: the one-off container gets compose's env_file."""
+    body = without_comments(text)
+
+    for name in (remote.TOKEN_ENV, usda.KEY_ENV, "TS_AUTHKEY", "tskey-"):
+        assert name not in text, name
+    assert not re.search(
+        r"^\s*(Environment|EnvironmentFile|LoadCredential|SetCredential)=", body, re.MULTILINE
+    )
+    assert "/etc/calories-mcp" not in body
+
+
+def runbook_section(heading: str) -> list[str]:
+    """The lines of the runbook section whose heading starts with `heading` (e.g. "### 10.1."),
+    up to the next heading of the same or a higher level."""
+    level = heading.split(" ", 1)[0]
+    lines = RUNBOOK.read_text().splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith(heading)]
+    assert len(starts) == 1, f"{RUNBOOK}: expected one section {heading!r}, found {len(starts)}"
+    end = next(
+        (
+            i
+            for i in range(starts[0] + 1, len(lines))
+            if re.match(rf"#{{1,{len(level)}}} ", lines[i])
+        ),
+        len(lines),
+    )
+    return lines[starts[0] + 1 : end]
+
+
+def first_line(lines: list[str], pattern: str) -> int:
+    found = [i for i, line in enumerate(lines) if re.search(pattern, line)]
+    assert found, f"no line matching {pattern!r}"
+    return found[0]
+
+
+def test_the_timer_is_enabled_only_after_the_image_is_rebuilt():
+    """A server deployed before B3 runs an image without calories-mcp-backup: after `git pull`
+    the image must be rebuilt (`up -d --build`) before the timer runs it, or every run fails."""
+    section = runbook_section("### 10.1.")
+
+    pull = first_line(section, r"\bgit pull\b")
+    build = first_line(section, r"^… up -d --build\b")
+    enable = first_line(section, r"systemctl enable --now calories-mcp-backup\.timer")
+    assert pull < build < enable
+
+
+def test_each_restore_snapshots_into_its_own_directory():
+    """make_backup replaces the day's file, so a fixed `--dir` loses the first pre-restore copy
+    when a second restore runs the same day: the directory carries the time of the run."""
+    section = runbook_section("### 10.3.")
+
+    (command,) = [line for line in section if f"--entrypoint {backup.PROG}" in line]
+    match = re.search(r"--dir\s+(\"[^\"]*\"|\S+)\s*$", command)
+    assert match, command
+    directory = match.group(1).strip('"')
+    assert directory.startswith("/data/before-restore-")
+    assert "$(date +%Y%m%d-%H%M%S)" in directory
