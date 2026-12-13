@@ -1,6 +1,6 @@
 # Журнал задачі A6 — USDA FoodData Central у `find_food`
 
-- PR: TBD
+- PR: #6
 - Гілка: `feat/a6-usda-fdc`
 
 ## Очікуваний результат
@@ -93,3 +93,7 @@ print(json.dumps(client.search(query), ensure_ascii=False, indent=2))
 
 | # | Раунд | Зауваження | Тест | Статус |
 | --- | --- | --- | --- | --- |
+| 1 | `/code-review high` | `usda._value`: зупинявся на першому id енергії в `KCAL` (1008, 2048, 2047) і повертав `number(...)` навіть коли той давав `None` (немає `value`, не число, поза межами) — до 2048/2047 не доходив, ккал ставали `null` | `test_unusable_energy_falls_back_to_the_next_id` (1008 без `value` / `null` / "n/a" / 5000 + 2048 = 58,2): до виправлення 4 failed — `E assert None == 58.2` | виправлено, 4 passed, `2d75989` |
+| 2 | `/code-review high` | `client_from_env()` виконується при імпорті; ключ не ASCII (типографські лапки, кирилиця) → `httpx2` кидає `UnicodeEncodeError` на заголовку `X-Api-Key`, і сервер не імпортується зовсім | `test_client_from_env` (+`cyrillic`, `smart-quotes`, `control` → `None`), `test_unusable_key_at_import_still_serves_tools_and_says_why` (`importlib.reload(usda)` з таким ключем → `CLIENT` = `None`, `build_server()` перелічує `find_food`, `note` = `usda.UNUSABLE_KEY` без ключа), `test_no_key_note_is_the_not_configured_one`: до виправлення 6 failed — `E UnicodeEncodeError: 'ascii' codec can't encode characters in position 0-3: ordinal not in range(128) (header 'X-Api-Key')`, `E assert <calories_mcp.usda.UsdaClient object ...> is None` (керівний символ), `E AttributeError: module 'calories_mcp.usda' has no attribute 'missing_note'`; stdio-перевірка з `USDA_FDC_API_KEY=ключ`: `tools/list: null`, exit 1 | виправлено, 6 passed; stdio з тим самим ключем — 11 інструментів, exit 0; `5a8c992` |
+
+Після рев'ю: `uv run pytest -q` — 389 passed (було 379), `ruff check .` і `ruff format --check .` чисті, stdio `tools/list` — 11 інструментів.
