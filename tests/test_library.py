@@ -35,7 +35,7 @@ def test_unknown_macro_is_stored_as_null_not_zero(conn):
     ("fields", "message"),
     [
         ({"name": "  "}, "can't be empty"),
-        ({"kcal": -1}, "kcal must be between 0 and 900"),
+        ({"kcal": -1}, "kcal must be between 0 and 1000"),
         ({"serving_g": 0}, "serving_g must be greater than 0 and at most 5000"),
         ({"source": "guess"}, "source must be one of"),
     ],
@@ -172,8 +172,8 @@ def test_update_food_unknown_id_and_nothing_to_change(conn):
 @pytest.mark.parametrize(
     ("fields", "message"),
     [
-        ({"kcal": 1e308}, "kcal must be between 0 and 900"),
-        ({"kcal": 900.1}, "kcal must be between 0 and 900"),
+        ({"kcal": 1e308}, "kcal must be between 0 and 1000"),
+        ({"kcal": 1000.1}, "kcal must be between 0 and 1000"),
         ({"protein": 100.1}, "protein must be between 0 and 100"),
         ({"fat": -0.1}, "fat must be between 0 and 100"),
         ({"carbs": 1e308}, "carbs must be between 0 and 100"),
@@ -194,19 +194,27 @@ def test_out_of_range_values_are_rejected_and_write_nothing(conn, fields, messag
 
 
 def test_boundary_values_are_accepted(conn):
-    food = save(conn, kcal=900, protein=100, fat=0, carbs=100, serving_g=5000)
+    food = save(conn, kcal=1000, protein=100, fat=0, carbs=100, serving_g=5000)
 
-    assert food["per_100g"] == {"kcal": 900, "protein": 100, "fat": 0, "carbs": 100}
+    assert food["per_100g"] == {"kcal": 1000, "protein": 100, "fat": 0, "carbs": 100}
     assert food["serving_g"] == 5000
 
 
+def test_pure_fat_at_902_kcal_is_accepted(conn):
+    """Code review (medium, round 3): USDA lists lard, beef tallow and cod liver oil at
+    902 kcal per 100 g, so a 900 kcal cap rejected real foods."""
+    food = save(conn, name="Смалець", kcal=902, protein=0, fat=100, carbs=0)
+
+    assert food["per_100g"] == {"kcal": 902, "protein": 0, "fat": 100, "carbs": 0}
+
+
 def test_bounds_are_input_only_an_older_row_stays_usable(conn):
-    """A food saved before the bounds (here 999 kcal, written directly) is still read and
+    """A food saved before the bounds (here 1500 kcal, written directly) is still read and
     can have other fields corrected: only the values given are checked."""
     food = save(conn)
-    conn.execute("UPDATE foods SET kcal = 999 WHERE id = ?", (food["id"],))
+    conn.execute("UPDATE foods SET kcal = 1500 WHERE id = ?", (food["id"],))
 
     updated = library.update_food(conn, food["id"], {"name": "гранола стара"})
 
-    assert updated["per_100g"]["kcal"] == 999
+    assert updated["per_100g"]["kcal"] == 1500
     assert updated["name"] == "гранола стара"

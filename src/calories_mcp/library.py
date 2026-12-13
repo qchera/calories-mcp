@@ -70,13 +70,14 @@ class Range:
         return {**low, "le": self.high, "allow_inf_nan": False}
 
 
-# Per 100 g: no food has more than 900 kcal (pure fat) or 100 g of a macro.
-KCAL = Range(0, 900)
+# Per 100 g: pure fats are the most energy-dense foods, ~902 kcal (USDA: lard, beef tallow,
+# cod liver oil), so 1000 kcal leaves headroom; a macro can't exceed 100 g.
+KCAL = Range(0, 1000)
 MACRO_G = Range(0, 100)
 NUTRIENT_RANGES = {"kcal": KCAL, "protein": MACRO_G, "fat": MACRO_G, "carbs": MACRO_G}
 SERVING_G = Range(0, 5000, low_open=True)
 # Eaten grams (of a food or a cooked dish) and an ingredient's grams in the pot: up to 10 kg,
-# so an entry is at most 10000 g × 900 kcal / 100 g = 90000 kcal.
+# so an entry is at most 10000 g × 1000 kcal / 100 g = 100000 kcal.
 GRAMS = Range(0, 10000, low_open=True)
 SERVINGS = Range(0, 100, low_open=True)
 PORTIONS = Range(0, 100, low_open=True)  # Eaten portions.

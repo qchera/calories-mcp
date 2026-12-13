@@ -425,7 +425,7 @@ def test_infinite_or_nan_amounts_are_a_tool_error_and_write_nothing(tmp_db, name
         ("update_recipe", {"recipe_id": 1, "portions": 101}),
         ("update_recipe", {"recipe_id": 1, "cooked_weight_g": 100001}),
         ("save_food", save_food_args("Сіль", 1e308, 0, 0, 0)),
-        ("save_food", save_food_args("Сіль", 901, 0, 0, 0)),
+        ("save_food", save_food_args("Сіль", 1000.1, 0, 0, 0)),
         ("save_food", save_food_args("Сіль", 0, 100.1, 0, 0)),
         ("save_food", save_food_args("Сіль", 0, 0, 0, 0, serving_g=5001)),
         ("update_food", {"food_id": 1, "carbs": 101}),
@@ -452,15 +452,25 @@ def test_range_bounds_show_in_the_tool_schemas():
     save_food = tools["save_food"]["properties"]
     kcal = next(t for t in save_food["kcal"]["anyOf"] if t.get("type") == "number")
 
-    assert (kcal["minimum"], kcal["maximum"]) == (0, 900)
+    assert (kcal["minimum"], kcal["maximum"]) == (0, 1000)
     assert json.dumps(tools["log"]).count('"maximum": 10000') >= 1
     portions = tools["save_recipe"]["properties"]["portions"]["anyOf"][0]
     assert (portions["minimum"], portions["maximum"]) == (0.1, 100)
 
 
+def test_pure_fat_at_902_kcal_is_saved_through_the_tool(tmp_db):
+    """Code review (medium, round 3): lard / tallow / cod liver oil are 902 kcal per 100 g."""
+    mcp = seeded_server()
+
+    result = call(mcp, "save_food", save_food_args("Смалець", 902, 0, 100, 0))
+
+    assert not result.is_error, result_text(result)
+    assert payload(result)["per_100g"]["kcal"] == 902
+
+
 def test_boundary_amounts_are_accepted(tmp_db):
     mcp = seeded_server()
-    food = payload(call(mcp, "save_food", save_food_args("Олія", 900, 0, 100, 0, serving_g=5000)))
+    food = payload(call(mcp, "save_food", save_food_args("Олія", 1000, 0, 100, 0, serving_g=5000)))
     recipe = {
         "name": "Олія на ложку",
         "items": [{"food_id": food["id"], "grams": 10000}],
@@ -476,5 +486,5 @@ def test_boundary_amounts_are_accepted(tmp_db):
 
     logged = payload(call(mcp, "log", {"items": items}))["logged"]
 
-    assert [entry["kcal"] for entry in logged[:1]] == [90000]
+    assert [entry["kcal"] for entry in logged[:1]] == [100000]
     assert all(entry["kcal"] > 0 for entry in logged)
