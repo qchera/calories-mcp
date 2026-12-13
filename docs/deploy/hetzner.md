@@ -323,7 +323,7 @@ ssh deploy@realbaza 'sudo tar -C /var/lib/calories-mcp/backups -cf - .' | tar -x
 ls -la ~/Backups/calories-mcp                   # calories-YYYY-MM-DD.db, права 600
 ```
 
-Команда працює, лише якщо `sudo` на сервері не питає пароль: без терміналу (`ssh -t` тут не можна — він зіпсує потік `tar`) запит пароля не з'явиться. Перевірка: `ssh deploy@realbaza sudo -n true && echo ok`. Чи так налаштовано для `deploy` — **не перевірено**. На Mac старі копії не видаляються самі — прибирайте вручну, коли захочете. Копії — особисті дані: не в git, не в спільні теки.
+Команда працює, лише якщо `sudo` на сервері не питає пароль: без терміналу (`ssh -t` тут не можна — він зіпсує потік `tar`) запит пароля не з'явиться. Перевірка: `ssh deploy@realbaza sudo -n true && echo ok`. Для `deploy` так налаштовано: перевірено 14.12.2026 — `sudo -n docker compose … run` і `sudo tar` з Mac пройшли без пароля. На Mac старі копії не видаляються самі — прибирайте вручну, коли захочете. Копії — особисті дані: не в git, не в спільні теки.
 
 Перевірити копію на Mac (необов'язково): `sqlite3 ~/Backups/calories-mcp/calories-YYYY-MM-DD.db 'PRAGMA integrity_check'` → `ok`.
 
