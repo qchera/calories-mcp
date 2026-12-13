@@ -124,6 +124,38 @@ def test_off_product_saved_from_its_code_is_found_by_the_typed_upc_a(conn, monke
     assert request.url.path == f"/api/v2/product/{UPC_AS_EAN}"
 
 
+AXA_14 = "0" + AXA  # A 14-digit spelling OFF answers with its 13-digit `code`.
+
+
+def test_off_result_keeps_the_requested_barcode_so_the_same_typing_hits_the_library(
+    conn, monkeypatch
+):
+    """OFF rewrites some codes (a 14-digit code with a leading 0 comes back as 13 digits).
+    The result's `barcode` is the code the owner asked for and `source_ref` is OFF's code, so
+    after saving it the same typing finds it in the library without asking OFF again."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx2.Response(200, text=off_fixture("product_found.json"))
+
+    install_off(monkeypatch, handler)
+    (found,) = tools.find_food(barcode=AXA_14)["off_results"]
+
+    assert found["barcode"] == AXA_14
+    assert found["source_ref"] == AXA
+    tools.save_food(
+        name=found["name"], barcode=found["barcode"], source="off",
+        source_ref=found["source_ref"], **found["per_100g"],
+    )  # fmt: skip
+
+    result = tools.find_food(barcode=AXA_14)
+
+    assert [food["barcode"] for food in result["foods"]] == [AXA_14]
+    assert "off_results" not in result
+    assert len(requests) == 1  # Only the first lookup reached OFF.
+
+
 @pytest.mark.parametrize("code", [UPC_A, "0 12345 67890 5", UPC_AS_EAN])
 def test_product_out_gives_the_canonical_barcode(code):
     """Whatever spelling OFF sends, `barcode` and `source_ref` are `normalize_barcode()`'s

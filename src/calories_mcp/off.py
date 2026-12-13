@@ -100,8 +100,8 @@ def _text(value: Any) -> str | None:
 
 def product_out(product: dict[str, Any]) -> dict[str, Any]:
     """An OFF product as returned to the model: like a library food, without `id`, with
-    `source` "off" and `source_ref` = barcode, both in `normalize_barcode()`'s canonical form
-    (what `save_food` stores and the owner's typed code normalizes to)."""
+    `source` "off" and `source_ref` = OFF's code, both in `normalize_barcode()`'s canonical
+    form. A barcode lookup (`OffClient.product`) replaces `barcode` with the requested code."""
     nutriments = product.get("nutriments")
     if not isinstance(nutriments, dict):
         nutriments = {}
@@ -160,7 +160,12 @@ class OffClient:
     def product(self, barcode: str) -> dict[str, Any] | None:
         """The product with this barcode (`normalize_barcode()`: digit groups and hyphens
         allowed); None when OFF doesn't have it or it is not a barcode (digits only; then
-        without a request)."""
+        without a request).
+
+        Its `barcode` is the requested code, not OFF's `code`: OFF rewrites some codes (a
+        14-digit code with a leading 0 comes back as 13 digits), and the library must hold
+        what the owner types, so the next lookup typed the same way finds it. OFF's `code`
+        stays in `source_ref`, its id at OFF."""
         barcode = normalize_barcode(barcode) or ""
         if not (barcode.isascii() and barcode.isdigit()):
             return None
@@ -171,7 +176,7 @@ class OffClient:
         data = _json(response)
         if data is None or data.get("status") != 1 or not isinstance(data.get("product"), dict):
             return None
-        return product_out(data["product"])
+        return {**product_out(data["product"]), "barcode": barcode}
 
     def search(self, query: str) -> list[dict[str, Any]]:
         """Up to `SEARCH_LIMIT` products matching `query` (OFF's order)."""
