@@ -11,7 +11,7 @@ from mcp import Client
 from mcp.server import MCPServer
 from mcp.types import CallToolResult
 
-from calories_mcp import diary, library, off
+from calories_mcp import diary, library, off, usda
 from calories_mcp.diary import LogItem
 
 # 10:00 in Kyiv (UTC+2 in December).
@@ -44,17 +44,24 @@ def result_text(result: CallToolResult) -> str:
     return " ".join(block.text for block in result.content)
 
 
-FIXTURES = Path(__file__).parent / "fixtures" / "off"
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def off_fixture(name: str) -> str:
     """The text of a recorded-shape Open Food Facts answer in `tests/fixtures/off/`."""
-    return (FIXTURES / name).read_text(encoding="utf-8")
+    return (FIXTURES / "off" / name).read_text(encoding="utf-8")
+
+
+def usda_fixture(name: str) -> str:
+    """The text of a recorded-shape USDA FoodData Central answer in `tests/fixtures/usda/`."""
+    return (FIXTURES / "usda" / name).read_text(encoding="utf-8")
 
 
 class OffStub:
     """A `httpx2.MockTransport` handler that answers every request with one fixture and
     records the requests it got."""
+
+    read = staticmethod(off_fixture)
 
     def __init__(self, fixture: str | None = None, status: int = 200, error=None):
         self.fixture = fixture
@@ -66,7 +73,7 @@ class OffStub:
         self.requests.append(request)
         if self.error is not None:
             raise self.error
-        return httpx2.Response(self.status, text=off_fixture(self.fixture) if self.fixture else "")
+        return httpx2.Response(self.status, text=self.read(self.fixture) if self.fixture else "")
 
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
@@ -82,4 +89,29 @@ def install_off(monkeypatch, handler: Handler, clock=time.monotonic) -> off.OffC
     way tests replace it: conftest installs a failing one for every test."""
     client = off_client(handler, clock)
     monkeypatch.setattr(off, "CLIENT", client)
+    return client
+
+
+class UsdaStub(OffStub):
+    """`OffStub` with fixtures from `tests/fixtures/usda/`."""
+
+    read = staticmethod(usda_fixture)
+
+
+def usda_client(
+    handler: Handler,
+    api_key: str | None = "TESTKEY123",
+    clock: Callable[[], float] = time.monotonic,
+) -> usda.UsdaClient:
+    """A USDA client with a fake key whose requests go to `handler` (a fresh rate limiter)."""
+    return usda.UsdaClient(api_key, transport=httpx2.MockTransport(handler), clock=clock)
+
+
+def install_usda(
+    monkeypatch, handler: Handler, api_key: str | None = "TESTKEY123", clock=time.monotonic
+) -> usda.UsdaClient:
+    """Make a `usda_client(handler, api_key)` the process-wide client that `find_food` uses.
+    conftest installs a failing one without a key (USDA not configured) for every test."""
+    client = usda_client(handler, api_key, clock)
+    monkeypatch.setattr(usda, "CLIENT", client)
     return client

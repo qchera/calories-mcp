@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Personal calorie tracker as an MCP server: the owner logs what they ate through Claude (mostly from the phone), and the server keeps a personal food library and diary in SQLite and reports macros (kcal, protein, fat, carbs) per item and per day/week. Part of the owner's Claude "Health" project, next to `~/PycharmProjects/garmin-mcp` — reuse its approaches (uv, ruff, pytest, MCP SDK, Docker, bearer token, error mapping), never import or mix its code.
 
-Status: A5 Open Food Facts in find_food.
+Status: Stage A done: library, diary, recipes, OFF, USDA.
 
 ## Commands
 
@@ -35,8 +35,8 @@ uv run calories-mcp                           # run the server over stdio
 - Scope is only the basics (D5): what was eaten, grams, macros per item and totals. No advice, meal plans or Google Docs writing — don't add them unasked.
 - The personal food library is the primary source (D2); Open Food Facts and USDA are reached only to add a new product, and a found product is never saved without an explicit `save_food`.
 - "Today" is computed in `Europe/Kyiv`, never UTC. A missing nutrient is `NULL`, not 0.
-- Open Food Facts User-Agent is a generic client name — never the owner's email or other personal data.
-- Secrets (bearer token, USDA key, Telegram bot token) live outside the repo; never ask for them in chat. Ask before adding any new env variable or dependency.
+- The Open Food Facts and USDA User-Agent is a generic client name — never the owner's email or other personal data.
+- Secrets (bearer token, USDA key in `USDA_FDC_API_KEY` (D11), Telegram bot token) live outside the repo; never ask for them in chat, never print or log their values. Ask before adding any new env variable or dependency.
 - The SQLite database and its backups never go into git. Test fixtures are synthetic.
 
 ## Repository conventions

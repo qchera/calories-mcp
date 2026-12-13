@@ -1,6 +1,6 @@
 """The MCP tool functions: thin wrappers that parse arguments and call `library` /
-`recipes` / `diary` (and `off`, Open Food Facts, from `find_food` when the library has no
-match).
+`recipes` / `diary` (and `off`, Open Food Facts, and `usda`, USDA FoodData Central, from
+`find_food` when the library has no match).
 
 Each call opens its own short-lived connection: sync tools run on worker threads, and a
 sqlite3 connection must not be shared between threads. The schema is migrated once, when the
@@ -14,9 +14,10 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from calories_mcp import db, diary, library, off, recipes
+from calories_mcp import db, diary, library, off, recipes, usda
 from calories_mcp.dates import parse_date
 from calories_mcp.diary import LogItem
+from calories_mcp.errors import CaloriesError
 from calories_mcp.library import (
     COOKED_WEIGHT_G,
     GRAMS,
@@ -52,8 +53,8 @@ CookedWeight = Annotated[
     Field(**COOKED_WEIGHT_G.field_kwargs(), description="Weight of the whole cooked dish in grams"),
 ]
 # One short line each: the full rule is in find_food's description (server.TOOLS).
-OFF_FOUND = "off_results: Open Food Facts candidates, NOT saved; see find_food's description."
-OFF_NOT_FOUND = "Not in the library or Open Food Facts: ask the owner for the label values."
+FOUND = "off_results/usda_results are candidates, NOT saved; see find_food's description."
+NOT_FOUND = "Not in the library or the outside sources: ask the owner for the label values."
 DateArg = Annotated[
     str | None, Field(description='YYYY-MM-DD, "today" or "yesterday" (Kyiv); default today')
 ]
@@ -145,9 +146,34 @@ def find_food(
         foods = library.find_food(conn, query=query, barcode=barcode)
     if foods:
         return {"foods": foods}
-    # Library first (D2): Open Food Facts only when nothing is saved.
-    found = off.CLIENT.find(query, barcode)
-    return {"foods": [], "off_results": found, "note": OFF_FOUND if found else OFF_NOT_FOUND}
+    # Library first (D2): the outside sources only when nothing is saved. Open Food Facts by
+    # the library's rule; USDA by name only, and only with a key (D11).
+    by_name = query is not None and bool(query.strip())
+    result: dict[str, Any] = {"foods": []}
+    notes: list[str] = []
+    errors: list[CaloriesError] = []
+    try:
+        result["off_results"] = off.CLIENT.find(query, barcode)
+    except CaloriesError as error:
+        if not (by_name and usda.CLIENT.configured):
+            raise  # The only source asked: its error is the answer, as before USDA.
+        result["off_results"] = []
+        errors.append(error)
+    if by_name and not usda.CLIENT.configured:
+        notes.append(usda.NOT_CONFIGURED)
+    elif by_name:
+        try:
+            result["usda_results"] = usda.CLIENT.search(query)
+        except CaloriesError as error:
+            if errors:  # Both sources failed: nothing to show.
+                raise CaloriesError(f"{errors[0]}. {error}") from None
+            result["usda_results"] = []
+            errors.append(error)
+    found = result["off_results"] or result.get("usda_results")
+    notes.insert(0, FOUND if found else NOT_FOUND)
+    notes.extend(f"{error} (the other source's results are shown)." for error in errors)
+    result["note"] = " ".join(notes)
+    return result
 
 
 def save_recipe(

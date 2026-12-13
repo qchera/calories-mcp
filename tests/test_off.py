@@ -11,6 +11,7 @@ from helpers import OffStub, call, install_off, off_client, off_fixture, result_
 
 from calories_mcp import library, off, server, tools
 from calories_mcp.errors import CaloriesError
+from calories_mcp.external import RateLimiter
 
 AXA = "4820237692566"
 
@@ -422,7 +423,7 @@ def test_rate_limit_reaches_the_model_through_the_server(monkeypatch):
 
 def test_rate_limiter_window_slides():
     clock = Clock()
-    limiter = off.RateLimiter(2, "calls", clock=clock)
+    limiter = RateLimiter(2, "calls", service="Open Food Facts", clock=clock)
 
     limiter.acquire()
     clock.now += 30
