@@ -171,8 +171,12 @@ def test_recipe_needs_portions_or_cooked_weight(conn, capellini):
 @pytest.mark.parametrize(
     ("pairs", "fields", "message"),
     [
-        ([("capellini", 100)], {"portions": 0}, "portions must be greater than 0"),
-        ([("capellini", 100)], {"cooked_weight_g": -5}, "cooked_weight_g must be greater than 0"),
+        ([("capellini", 100)], {"portions": 0}, "portions must be between 0.1 and 100"),
+        (
+            [("capellini", 100)],
+            {"cooked_weight_g": -5},
+            "cooked_weight_g must be between 1 and 100000",
+        ),
         ([("capellini", 100)], {"name": "  ", "portions": 1}, "can't be empty"),
         ([("capellini", 100), (99, 50)], {"portions": 1}, "No food with id 99"),
         ([("capellini", 100), ("capellini", 50)], {"portions": 1}, "listed twice"),
@@ -326,7 +330,7 @@ def test_update_recipe_errors(conn, pasta, capellini):
         recipes.update_recipe(conn, pasta["id"], name="БОРЩ")
     with pytest.raises(CaloriesError, match="No food with id 99"):
         recipes.update_recipe(conn, pasta["id"], items=items((99, 10)))
-    with pytest.raises(CaloriesError, match="portions must be greater than 0"):
+    with pytest.raises(CaloriesError, match="portions must be between 0.1 and 100"):
         recipes.update_recipe(conn, pasta["id"], portions=0)
     assert len(recipes.get_recipe(conn, pasta["id"])["items"]) == 2  # Nothing was replaced.
 
@@ -366,9 +370,9 @@ def test_save_and_update_recipe_reject_non_finite_amounts(conn, pasta, capellini
     """For direct callers: inf portions would make per_portion 0 kcal."""
     field = next(iter(fields))
 
-    with pytest.raises(CaloriesError, match=f"{field} must be a finite number"):
+    with pytest.raises(CaloriesError, match=f"{field} must be between"):
         recipes.save_recipe(conn, name="Пиріг", items=items((capellini, 100)), **fields)
-    with pytest.raises(CaloriesError, match=f"{field} must be a finite number"):
+    with pytest.raises(CaloriesError, match=f"{field} must be between"):
         recipes.update_recipe(conn, pasta["id"], **fields)
 
     assert conn.execute("SELECT count(*) FROM recipes").fetchone()[0] == 1
@@ -378,7 +382,7 @@ def test_save_and_update_recipe_reject_non_finite_amounts(conn, pasta, capellini
 def test_recipe_rejects_non_finite_ingredient_grams(conn, capellini):
     bad = [RecipeItem.model_construct(food_id=capellini, grams=math.inf)]
 
-    with pytest.raises(CaloriesError, match="grams must be a finite number"):
+    with pytest.raises(CaloriesError, match="grams must be greater than 0 and at most 10000"):
         recipes.save_recipe(conn, name="Пиріг", items=bad, portions=1)
     assert conn.execute("SELECT count(*) FROM recipe_items").fetchone()[0] == 0
 
@@ -395,7 +399,9 @@ def test_log_rejects_non_finite_recipe_amounts(conn, pasta, item):
     """`model_construct` skips the pydantic checks, as a direct caller could."""
     bad = LogItem.model_construct(recipe_id=pasta["id"], **item)
 
-    with pytest.raises(CaloriesError, match=f"{next(iter(item))} must be a finite number"):
+    with pytest.raises(
+        CaloriesError, match=f"{next(iter(item))} must be greater than 0 and at most"
+    ):
         diary.log(conn, [bad], None, NOW)
     assert conn.execute("SELECT count(*) FROM entries").fetchone()[0] == 0
 
@@ -403,6 +409,65 @@ def test_log_rejects_non_finite_recipe_amounts(conn, pasta, item):
 def test_edit_entry_rejects_non_finite_portions(conn, pasta):
     entry = log(conn, {"recipe_id": pasta["id"], "portions": 1})["logged"][0]
 
-    with pytest.raises(CaloriesError, match="portions must be a finite number"):
+    with pytest.raises(CaloriesError, match="portions must be greater than 0 and at most 100"):
         diary.edit_entry(conn, entry["id"], portions=math.inf, now=NOW)
     assert db_entry(conn, entry["id"])["portions"] == 1
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"portions": 1e-308}, "portions must be between 0.1 and 100"),
+        ({"portions": 100.5}, "portions must be between 0.1 and 100"),
+        ({"cooked_weight_g": 0.5}, "cooked_weight_g must be between 1 and 100000"),
+        ({"cooked_weight_g": 1e308}, "cooked_weight_g must be between 1 and 100000"),
+    ],
+)
+def test_save_and_update_recipe_reject_out_of_range_amounts(
+    conn, pasta, capellini, fields, message
+):
+    """Code review (medium): portions=1e-308 made per_portion inf and a logged portion an
+    inf snapshot."""
+    with pytest.raises(CaloriesError, match=message):
+        recipes.save_recipe(conn, name="Пиріг", items=items((capellini, 100)), **fields)
+    with pytest.raises(CaloriesError, match=message):
+        recipes.update_recipe(conn, pasta["id"], **fields)
+
+    assert conn.execute("SELECT count(*) FROM recipes").fetchone()[0] == 1
+    assert recipes.get_recipe(conn, pasta["id"]) == pasta
+
+
+def test_recipe_rejects_out_of_range_ingredient_grams(conn, capellini):
+    bad = [RecipeItem.model_construct(food_id=capellini, grams=1e308)]
+
+    with pytest.raises(CaloriesError, match="grams must be greater than 0 and at most 10000"):
+        recipes.save_recipe(conn, name="Пиріг", items=bad, portions=1)
+    assert conn.execute("SELECT count(*) FROM recipe_items").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    ("item", "message"),
+    [
+        ({"grams": 1e308}, "grams must be greater than 0 and at most 10000"),
+        ({"portions": 1e308}, "portions must be greater than 0 and at most 100"),
+    ],
+)
+def test_log_rejects_out_of_range_recipe_amounts(conn, pasta, item, message):
+    """Code review (medium): 1e308 g of a 1350 g pasta pot gave an entry of 1.33e308 kcal,
+    and two of them a day total of inf."""
+    bad = LogItem.model_construct(recipe_id=pasta["id"], **item)
+
+    with pytest.raises(CaloriesError, match=message):
+        diary.log(conn, [bad], None, NOW)
+    assert conn.execute("SELECT count(*) FROM entries").fetchone()[0] == 0
+
+
+def test_recipe_boundary_amounts_are_accepted(conn, capellini):
+    recipe = recipes.save_recipe(
+        conn, name="Пиріг", items=items((capellini, 10000)), portions=0.1, cooked_weight_g=100000
+    )
+    entry = log(conn, {"recipe_id": recipe["id"], "portions": 100})["logged"][0]
+
+    assert recipe["portions"] == 0.1
+    assert recipe["cooked_weight_g"] == 100000
+    assert entry["kcal"] == 359 * 100 * 1000  # The whole pot × 1000.

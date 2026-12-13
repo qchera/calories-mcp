@@ -335,6 +335,24 @@ def db_state(tmp_db) -> dict:
         }
 
 
+def seeded_server() -> MCPServer:
+    """A server over the temporary database with food 1 (serving 40 g), recipe 1
+    (2 portions, 1000 g cooked), entries 1 (grams) and 2 (portions)."""
+    mcp = server.build_server()
+    food_args = save_food_args("Капеліні", 359, 12.5, 2, 71, serving_g=40)
+    food = payload(call(mcp, "save_food", food_args))["id"]
+    recipe = {
+        "name": "Капеліні",
+        "items": [{"food_id": food, "grams": 500}],
+        "portions": 2,
+        "cooked_weight_g": 1000,
+    }
+    recipe_id = payload(call(mcp, "save_recipe", recipe))["id"]
+    for item in ({"food_id": food, "grams": 100}, {"recipe_id": recipe_id, "portions": 1}):
+        payload(call(mcp, "log", {"items": [item]}))
+    return mcp
+
+
 @pytest.mark.parametrize(
     ("name", "arguments"),
     [
@@ -370,18 +388,7 @@ def test_infinite_or_nan_amounts_are_a_tool_error_and_write_nothing(tmp_db, name
     makes totals inf (not valid JSON); NaN already fails gt=0 and is a regression guard.
     Food 1 (serving 40 g), recipe 1 (2 portions, 1000 g cooked), entries 1 (grams) and
     2 (portions) exist, so every call would succeed with a finite amount."""
-    mcp = server.build_server()
-    food_args = save_food_args("Капеліні", 359, 12.5, 2, 71, serving_g=40)
-    food = payload(call(mcp, "save_food", food_args))["id"]
-    recipe = {
-        "name": "Капеліні",
-        "items": [{"food_id": food, "grams": 500}],
-        "portions": 2,
-        "cooked_weight_g": 1000,
-    }
-    recipe_id = payload(call(mcp, "save_recipe", recipe))["id"]
-    for item in ({"food_id": food, "grams": 100}, {"recipe_id": recipe_id, "portions": 1}):
-        payload(call(mcp, "log", {"items": [item]}))
+    mcp = seeded_server()
     before = db_state(tmp_db)
 
     result = call(mcp, name, arguments)
@@ -389,3 +396,85 @@ def test_infinite_or_nan_amounts_are_a_tool_error_and_write_nothing(tmp_db, name
     assert result.is_error, result_text(result)
     assert db_state(tmp_db) == before
     assert payload(call(mcp, "get_day", {}))["totals"]["kcal"] == 359 + 897.5
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("log", {"items": [{"food_id": 1, "grams": 1e308}]}),
+        ("log", {"items": [{"food_id": 1, "grams": 10000.1}]}),
+        ("log", {"items": [{"food_id": 1, "servings": 101}]}),
+        ("log", {"items": [{"recipe_id": 1, "grams": 1e308}]}),
+        ("log", {"items": [{"recipe_id": 1, "portions": 1e308}]}),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1}], "portions": 1e-308},
+        ),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1}], "portions": 0.09},
+        ),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1e308}], "portions": 1},
+        ),
+        (
+            "save_recipe",
+            {"name": "Пиріг", "items": [{"food_id": 1, "grams": 1}], "cooked_weight_g": 0.5},
+        ),
+        ("update_recipe", {"recipe_id": 1, "portions": 101}),
+        ("update_recipe", {"recipe_id": 1, "cooked_weight_g": 100001}),
+        ("save_food", save_food_args("Сіль", 1e308, 0, 0, 0)),
+        ("save_food", save_food_args("Сіль", 901, 0, 0, 0)),
+        ("save_food", save_food_args("Сіль", 0, 100.1, 0, 0)),
+        ("save_food", save_food_args("Сіль", 0, 0, 0, 0, serving_g=5001)),
+        ("update_food", {"food_id": 1, "carbs": 101}),
+        ("edit_entry", {"entry_id": 1, "grams": 1e308}),
+        ("edit_entry", {"entry_id": 2, "portions": 1e308}),
+    ],
+)
+def test_out_of_range_amounts_are_a_tool_error_and_write_nothing(tmp_db, name, arguments):
+    """Code review (medium): finite but huge inputs overflowed to inf in computed values
+    (1e308 g of pasta twice -> day total Infinity, invalid JSON; portions=1e-308 -> inf
+    per_portion). Inputs now have domain bounds, see `library` ranges."""
+    mcp = seeded_server()
+    before = db_state(tmp_db)
+
+    result = call(mcp, name, arguments)
+
+    assert result.is_error, result_text(result)
+    assert db_state(tmp_db) == before
+
+
+def test_range_bounds_show_in_the_tool_schemas():
+    """The model sees the limits in the input schema, not only in an error after the call."""
+    tools = {tool.name: tool.input_schema for tool in list_tools(server.build_server())}
+    save_food = tools["save_food"]["properties"]
+    kcal = next(t for t in save_food["kcal"]["anyOf"] if t.get("type") == "number")
+
+    assert (kcal["minimum"], kcal["maximum"]) == (0, 900)
+    assert json.dumps(tools["log"]).count('"maximum": 10000') >= 1
+    portions = tools["save_recipe"]["properties"]["portions"]["anyOf"][0]
+    assert (portions["minimum"], portions["maximum"]) == (0.1, 100)
+
+
+def test_boundary_amounts_are_accepted(tmp_db):
+    mcp = seeded_server()
+    food = payload(call(mcp, "save_food", save_food_args("Олія", 900, 0, 100, 0, serving_g=5000)))
+    recipe = {
+        "name": "Олія на ложку",
+        "items": [{"food_id": food["id"], "grams": 10000}],
+        "portions": 0.1,
+        "cooked_weight_g": 100000,
+    }
+    recipe_id = payload(call(mcp, "save_recipe", recipe))["id"]
+    items = [
+        {"food_id": food["id"], "grams": 10000},
+        {"food_id": food["id"], "servings": 100},
+        {"recipe_id": recipe_id, "portions": 100},
+    ]
+
+    logged = payload(call(mcp, "log", {"items": items}))["logged"]
+
+    assert [entry["kcal"] for entry in logged[:1]] == [90000]
+    assert all(entry["kcal"] > 0 for entry in logged)

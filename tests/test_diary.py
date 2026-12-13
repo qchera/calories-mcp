@@ -156,7 +156,7 @@ def test_late_evening_utc_is_the_next_kyiv_day(conn, granola):
 
 def test_edit_grams_rescales_the_snapshot(conn, granola):
     entry = log(conn, {"food_id": granola, "grams": 100})["logged"][0]
-    library.update_food(conn, granola, {"kcal": 999.0})  # Not re-read by the edit.
+    library.update_food(conn, granola, {"kcal": 800.0})  # Not re-read by the edit.
 
     edited = diary.edit_entry(conn, entry["id"], grams=50, now=NOW)
 
@@ -326,7 +326,9 @@ def test_log_rejects_non_finite_food_amounts(conn, granola, item):
     """`model_construct` skips the pydantic checks, as a direct caller could."""
     bad = LogItem.model_construct(food_id=granola, **item)
 
-    with pytest.raises(CaloriesError, match=f"{next(iter(item))} must be a finite number"):
+    with pytest.raises(
+        CaloriesError, match=f"{next(iter(item))} must be greater than 0 and at most"
+    ):
         diary.log(conn, [bad], None, NOW)
     assert diary.get_day(conn, TODAY)["entries"] == []
 
@@ -335,6 +337,37 @@ def test_log_rejects_non_finite_food_amounts(conn, granola, item):
 def test_edit_entry_rejects_non_finite_grams(conn, granola, grams):
     entry = log(conn, {"food_id": granola, "grams": 100})["logged"][0]
 
-    with pytest.raises(CaloriesError, match="grams must be a finite number"):
+    with pytest.raises(CaloriesError, match="grams must be greater than 0 and at most 10000"):
         diary.edit_entry(conn, entry["id"], grams=grams, now=NOW)
     assert diary.get_day(conn, TODAY)["entries"] == [entry]
+
+
+@pytest.mark.parametrize(
+    ("item", "message"),
+    [
+        ({"grams": 1e308}, "grams must be greater than 0 and at most 10000"),
+        ({"grams": 10000.1}, "grams must be greater than 0 and at most 10000"),
+        ({"servings": 100.1}, "servings must be greater than 0 and at most 100"),
+    ],
+)
+def test_log_rejects_out_of_range_food_amounts(conn, granola, item, message):
+    """Code review (medium): finite 1e308 g overflowed the day total to inf."""
+    bad = LogItem.model_construct(food_id=granola, **item)
+
+    with pytest.raises(CaloriesError, match=message):
+        diary.log(conn, [bad], None, NOW)
+    assert diary.get_day(conn, TODAY)["entries"] == []
+
+
+def test_edit_entry_rejects_out_of_range_grams(conn, granola):
+    entry = log(conn, {"food_id": granola, "grams": 100})["logged"][0]
+
+    with pytest.raises(CaloriesError, match="grams must be greater than 0 and at most 10000"):
+        diary.edit_entry(conn, entry["id"], grams=1e308, now=NOW)
+    assert diary.get_day(conn, TODAY)["entries"] == [entry]
+
+
+def test_boundary_food_amounts_are_accepted(conn, granola):
+    entries = log(conn, {"food_id": granola, "grams": 10000})["logged"]
+
+    assert entries[0]["grams"] == 10000

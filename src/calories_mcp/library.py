@@ -9,9 +9,9 @@ brand, and aliases are stored as keys already. The food's own name is not stored
 alias: a renamed food would keep its old name as a stale alias.
 """
 
-import math
 import sqlite3
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
 from calories_mcp.errors import CaloriesError
@@ -37,11 +37,52 @@ def round_portions(value: float | None) -> float | None:
     return None if value is None else round(value, 2)
 
 
-def check_finite(field: str, value: float | None) -> None:
-    """A CaloriesError for inf or NaN: they pass `> 0` / `>= 0` checks (or are stored as
-    NULL) and would make every total inf."""
-    if value is not None and not math.isfinite(value):
-        raise CaloriesError(f"{field} must be a finite number")
+@dataclass(frozen=True)
+class Range:
+    """Realistic domain bounds of one input: `low < value <= high` when `low_open`, else
+    `low <= value <= high`.
+
+    Inputs only (stored rows are not re-checked): a finite but huge amount (1e308 g) or a
+    tiny divisor (portions 1e-308) overflowed computed values to inf, which is not valid
+    JSON. inf and NaN are out of every range. `field_kwargs` puts the same bounds into a
+    pydantic `Field`, so the tool's input schema shows them to the model.
+    """
+
+    low: float
+    high: float
+    low_open: bool = False
+
+    def check(self, field: str, value: float | None) -> None:
+        """A CaloriesError when `value` (None = not given) is outside the range."""
+        if value is None:
+            return
+        inside = self.low < value if self.low_open else self.low <= value
+        if not (inside and value <= self.high):
+            raise CaloriesError(f"{field} must be {self}")
+
+    def __str__(self) -> str:
+        if self.low_open:
+            return f"greater than {self.low:g} and at most {self.high:g}"
+        return f"between {self.low:g} and {self.high:g}"
+
+    def field_kwargs(self) -> dict[str, Any]:
+        low = {"gt": self.low} if self.low_open else {"ge": self.low}
+        return {**low, "le": self.high, "allow_inf_nan": False}
+
+
+# Per 100 g: no food has more than 900 kcal (pure fat) or 100 g of a macro.
+KCAL = Range(0, 900)
+MACRO_G = Range(0, 100)
+NUTRIENT_RANGES = {"kcal": KCAL, "protein": MACRO_G, "fat": MACRO_G, "carbs": MACRO_G}
+SERVING_G = Range(0, 5000, low_open=True)
+# Eaten grams (of a food or a cooked dish) and an ingredient's grams in the pot: up to 10 kg,
+# so an entry is at most 10000 g × 900 kcal / 100 g = 90000 kcal.
+GRAMS = Range(0, 10000, low_open=True)
+SERVINGS = Range(0, 100, low_open=True)
+PORTIONS = Range(0, 100, low_open=True)  # Eaten portions.
+# How many portions a pot makes: a lower bound, so per_portion (totals / portions) can't explode.
+RECIPE_PORTIONS = Range(0.1, 100)
+COOKED_WEIGHT_G = Range(1, 100000)
 
 
 def macros(row: sqlite3.Row) -> Nutrients:
@@ -84,13 +125,8 @@ def _clean(text: str | None) -> str | None:
 def _check_values(values: dict[str, Any]) -> None:
     if "name" in values and values["name"] is None:
         raise CaloriesError("A name can't be empty")
-    for field in (*MACROS, "serving_g"):
-        check_finite(field, values.get(field))
-    for field in MACROS:
-        if values.get(field) is not None and values[field] < 0:
-            raise CaloriesError(f"{field} can't be negative")
-    if values.get("serving_g") is not None and values["serving_g"] <= 0:
-        raise CaloriesError("serving_g must be greater than 0")
+    for field, bounds in (*NUTRIENT_RANGES.items(), ("serving_g", SERVING_G)):
+        bounds.check(field, values.get(field))
     if "source" in values and values["source"] not in SOURCES:
         raise CaloriesError(f"source must be one of {', '.join(SOURCES)}")
 
