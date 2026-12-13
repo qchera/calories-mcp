@@ -98,6 +98,15 @@ Telegram-бот (етап C) ─────────────── ли�
 
 Так само, як garmin-mcp (його `docs/DECISIONS.md` D8–D9 і `docs/deploy/hetzner.md`): Docker Compose з окремим вузлом Tailscale Funnel, bearer-токен, `GET /health` без даних, файлова система лише для читання, крім теки `/data`. Щоденний бекап бази командою `sqlite3 .backup` (не копіювати файл під час запису); копії — на VPS і періодично на Mac власника (D13).
 
+### Контейнери (B2)
+
+Runbook для власника — [`deploy/hetzner.md`](./deploy/hetzner.md). Коротко:
+
+- [`Dockerfile`](../Dockerfile): `python:3.12.16-slim-trixie`, uv 0.13.14 у стадії збирання (multi-stage, як у garmin-mcp), користувач `10002:10002`, `ENTRYPOINT ["calories-mcp", "--http"]`, HEALTHCHECK через `urllib` на `/health` (curl у slim немає). Часові пояси дає Debian-пакет `tzdata` базового образу — залежність `tzdata` з PyPI не потрібна. [`.dockerignore`](../.dockerignore) не пускає в контекст `.env*`, бази й бекапи.
+- [`deploy/docker/compose.yaml`](../deploy/docker/compose.yaml): проєкт і bridge-мережа `calories-mcp` (не `internal`: потрібні OFF і USDA), без `ports:`. Сервіс `tailscale` (сайдкар, `hostname: ts-calories-mcp`, вузол `calories-mcp`, `tag:calories-mcp`, Funnel за [`serve.json`](../deploy/docker/serve.json) на `http://calories-mcp:8000`) і сервіс `calories-mcp` (`read_only`, `tmpfs /tmp`, `cap_drop: ALL`, `no-new-privileges`, `TZ: Europe/Kyiv`, `CALORIES_MCP_DB=/data/calories.db`). Обидва — 256 МБ, `unless-stopped`, логи 3 × 10 МБ.
+- `/data` — bind **теки** `/var/lib/calories-mcp` (власник 10002, 700, `create_host_path: false`), а не файла: WAL кладе поряд `-wal` і `-shm`. Секрети — лише `env_file` `/etc/calories-mcp/env` (`CALORIES_MCP_TOKEN`, `USDA_FDC_API_KEY`) і `/etc/calories-mcp/tailscale.env` (`TS_AUTHKEY`).
+- Ці правила перевіряє `tests/test_deploy.py` (текстом, без YAML-парсера).
+
 ### Режим HTTP (`calories-mcp --http`, B1)
 
 - Код — `src/calories_mcp/remote.py`; `server.main()` розбирає аргументи (`argparse`): без них — stdio, як раніше; з `--http` — `remote.run()`.

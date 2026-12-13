@@ -15,6 +15,9 @@ uv run pytest tests/test_server.py::test_name # a single test
 uv run ruff check .                           # lint
 uv run ruff format .                          # format
 uv run calories-mcp                           # run the server over stdio
+uv run calories-mcp --http                    # run over Streamable HTTP (needs CALORIES_MCP_TOKEN, D12)
+uv run calories-mcp-token                     # print a new random bearer token
+sudo docker compose -f deploy/docker/compose.yaml up -d --build   # on the VPS only (owner): docs/deploy/hetzner.md
 ```
 
 ## Documentation
@@ -25,6 +28,7 @@ uv run calories-mcp                           # run the server over stdio
 | `docs/BACKLOG.md` | Open tasks only, with IDs and "done when" |
 | `docs/DECISIONS.md` | The owner's decisions (D1…) — record new ones there when made |
 | `docs/DESIGN.md` | Data model, tools, external APIs, deploy — the technical plan |
+| `docs/deploy/hetzner.md` | Runbook for the owner: deploy to the Hetzner VPS (Docker Compose + Tailscale Funnel) |
 | `docs/journal/` | History: research, handoffs, closed backlog items, per-task journals |
 
 - A closed or dropped backlog item **moves** to `docs/journal/backlog-closed.md` (its section, `[x]`, same ID, date, what was done) in the same commit as the code. IDs are never reused; no counters.
